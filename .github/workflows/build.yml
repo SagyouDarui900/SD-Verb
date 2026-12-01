@@ -25,7 +25,7 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -A x64
 
-      - name: Build Release (VST3 & Standalone)
+      - name: Build Release (VST3)
         run: cmake --build build --config Release -- /nr:false /m:1
 
       - name: Run tests
@@ -36,7 +36,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item -Path "build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3" -Destination "dist/SD-Verb.vst3" -Recurse
-          Copy-Item -Path "build/SDVerb_artefacts/Release/Standalone/SD-Verb.exe" -Destination "dist/SD-Verb.exe"
           Copy-Item -Path "LICENSE" -Destination "dist/LICENSE"
           Compress-Archive -Path "dist/*" -DestinationPath "SD-Verb-Windows-x64.zip" -Force
 

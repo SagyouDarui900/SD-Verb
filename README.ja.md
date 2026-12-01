@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
-SD-Verb は、C++20 と JUCE 8 で実装された 64bit VST3 / スタンドアロン対応のリバーブプラグインです。短めの減衰を持つ Feedback Delay Network (FDN) および Schroeder 型リバーブに加え、テンポ同期対応ゲートとダッキング機能を内蔵しています。
+SD-Verb は、C++20 と JUCE 8 で実装された 64bit VST3 のリバーブプラグインです。短めの減衰を持つ Feedback Delay Network (FDN) および Schroeder 型リバーブに加え、テンポ同期対応ゲートとダッキング機能を内蔵しています。
 
 ## 主な機能
 
@@ -122,7 +122,7 @@ SD-Verb は、C++20 と JUCE 8 で実装された 64bit VST3 / スタンドア�
 # JUCE 8 が未配置の場合はクローンする
 git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
 
-# Release 構成でコンフィグ・ビルド（VST3 と Standalone）
+# Release 構成でコンフィグ・ビルド（VST3）
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release -- /nr:false /m:1
 ```
@@ -132,7 +132,6 @@ cmake --build build --config Release -- /nr:false /m:1
 ### 出力ファイル
 
 - **VST3**: `build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3`
-- **Standalone**: `build/SDVerb_artefacts/Release/Standalone/SD-Verb.exe`
 
 `SD-Verb.vst3` を `C:\Program Files\Common Files\VST3\` へコピーすると、REAPER などの VST3 対応 DAW から読み込めます。
 

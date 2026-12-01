@@ -2,7 +2,7 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
-SD-Verb is a 64-bit VST3 and Standalone audio reverb plugin written in C++20 and JUCE 8. It implements short-decay Feedback Delay Network (FDN) and Schroeder reverb algorithms combined with a synchronized gate and built-in reverb ducker.
+SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It implements short-decay Feedback Delay Network (FDN) and Schroeder reverb algorithms combined with a synchronized gate and built-in reverb ducker.
 
 ## Features
 
@@ -122,7 +122,7 @@ Select presets from the top-right dropdown menu in the plugin window or from the
 # Clone JUCE 8 if not already present
 git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
 
-# Configure and build Release targets (VST3 and Standalone)
+# Configure and build Release target (VST3)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release -- /nr:false /m:1
 ```
@@ -132,7 +132,6 @@ cmake --build build --config Release -- /nr:false /m:1
 ### Output Artifacts
 
 - **VST3**: `build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3`
-- **Standalone**: `build/SDVerb_artefacts/Release/Standalone/SD-Verb.exe`
 
 Copy `SD-Verb.vst3` to `C:\Program Files\Common Files\VST3\` to load it in a VST3-compatible DAW (such as REAPER).
 
