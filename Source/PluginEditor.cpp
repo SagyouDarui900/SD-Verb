@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "dsp/RateTables.h"
 #include <cmath>
 
 namespace
@@ -383,15 +384,13 @@ void SDVerbAudioProcessorEditor::updateVisualizerShape()
     if (pdlySyncOn)
     {
         const int rateIdx = static_cast<int>(apvts.getRawParameterValue("pdly_rate")->load());
-        constexpr float pdlyBeatsTable[6] = { 0.0625f, 0.125f, 1.0f / 6.0f, 0.25f, 1.0f / 3.0f, 0.5f };
-        predelay = juce::jlimit(0.0f, 500.0f, static_cast<float>((60.0 / bpm) * pdlyBeatsTable[juce::jlimit(0, 5, rateIdx)] * 1000.0));
+        predelay = juce::jlimit(0.0f, 500.0f, static_cast<float>((60.0 / bpm) * sdverb::getPreDelayRateBeats(rateIdx) * 1000.0));
     }
 
     if (syncOn)
     {
         const int rateIdx = static_cast<int>(apvts.getRawParameterValue("gate_rate")->load());
-        constexpr float beatsTable[6] = { 0.125f, 0.25f, 0.5f, 1.0f, 1.0f / 6.0f, 0.75f };
-        holdMs = static_cast<float>((60.0 / bpm) * beatsTable[juce::jlimit(0, 5, rateIdx)] * 1000.0);
+        holdMs = static_cast<float>((60.0 / bpm) * sdverb::getRateBeats(rateIdx) * 1000.0);
     }
 
     visualizer.updateShapeParameters(predelay, decay, gateOn, gateThresh, holdMs, gateRel, width);
@@ -785,7 +784,7 @@ void SDVerbAudioProcessorEditor::resized()
     auto placeKnob = [this, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
         const int lblH = juce::roundToInt(14.0f * scaleY);
-        k.label.setFont(lookAndFeel.getNumericFontOptions(11.5f * scaleY));
+        k.label.setFont(lookAndFeel.getNumericFontOptions(juce::jmax(10.0f, 11.5f * scaleY)));
         k.label.setBounds(cell.removeFromTop(lblH));
         k.slider.setBounds(cell.reduced(0, juce::roundToInt(1.0f * scaleY)));
     };

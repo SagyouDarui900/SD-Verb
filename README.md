@@ -57,7 +57,7 @@ SD-Verb is a 64-bit VST3 and Standalone audio reverb plugin written in C++20 and
 | `gate_rel` | Gate Rel | `5.0 - 300.0 ms` | `30.0 ms` | Gate release time after hold expires |
 | `duck_amount` | Ducking | `0.0 - 100.0 %` | `0.0 %` | Attenuation depth applied to wet signal during dry input |
 | `lofi_enabled` | Lo-Fi Feedback | `OFF`, `ON` | `OFF` | Applies sample-rate reduction and bit quantization inside the feedback loop |
-| `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal |
+| `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal. Note: there is no output limiter, so at `200 %` with uncorrelated L/R the wet RMS rises by about `+4 dB` and can exceed `0 dBFS` |
 | `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/Wet balance |
 
 ---
@@ -103,7 +103,7 @@ Select presets from the top-right dropdown menu in the plugin window or from the
 - **Double-click knob**: Resets the parameter to its default value.
 - **`Shift + Double-click` / `Alt + Click` / Click value text**: Opens inline numeric input (accepts units such as `12k` or note values such as `1/16T`).
 - **Right-click knob**: Opens the DAW host parameter context menu.
-- **Top-right preset selector**: Switches between the 8 built-in presets and synchronizes with the host program list.
+- **Top-right preset selector**: Switches between the 10 built-in presets and synchronizes with the host program list.
 
 ---
 

@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDVerb VERSION 1.0.0)
+project(SDVerb VERSION 1.1.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+enable_testing()
 
 add_subdirectory(JUCE)
 
@@ -35,6 +37,8 @@ target_sources(SDVerb PRIVATE
     Source/PluginEditor.h
     Source/dsp/FdnReverb.h
     Source/dsp/GateDucker.h
+    Source/dsp/FactoryPresets.h
+    Source/dsp/RateTables.h
     Source/ui/RetroLookAndFeel.h
     Source/ui/VerbVisualizer.h
 )
@@ -61,3 +65,57 @@ target_link_libraries(SDVerb
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+# ------------------------------------------------------------------------------
+# Unit Tests (same pattern as SD-Tune: plain CHECK-macro executables + CTest)
+# ------------------------------------------------------------------------------
+function(sdverb_add_dsp_test target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    target_compile_features(${target_name} PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4)
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME ${target_name} COMMAND ${target_name})
+endfunction()
+
+sdverb_add_dsp_test(FdnReverbTest  Tests/FdnReverbTest.cpp)
+sdverb_add_dsp_test(GateDuckerTest Tests/GateDuckerTest.cpp)
+
+# ------------------------------------------------------------------------------
+# Processor Test (full SDVerbAudioProcessor end-to-end verification)
+# ------------------------------------------------------------------------------
+juce_add_console_app(ProcessorTest PRODUCT_NAME "SDVerb_ProcessorTest")
+
+target_sources(ProcessorTest PRIVATE
+    Tests/ProcessorTest.cpp
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+)
+
+target_include_directories(ProcessorTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_compile_definitions(ProcessorTest PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JucePlugin_Name="SD-Verb"
+)
+
+target_link_libraries(ProcessorTest
+    PRIVATE
+        SDVerb_Assets
+        juce::juce_audio_utils
+        juce::juce_dsp
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+add_test(NAME ProcessorTest COMMAND ProcessorTest)

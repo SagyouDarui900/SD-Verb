@@ -227,7 +227,9 @@ public:
         {
             g.setColour(shouldDrawButtonAsDown ? palette.mainAccent.darker(0.15f) : palette.mainAccent);
             g.fillRoundedRectangle(bounds, corner);
-            g.setColour(palette.mainAccent);
+            // Darker rim so the ON outline stays visible (same treatment as
+            // the SD-Tune white-key ON fix): fill and rim must differ
+            g.setColour(palette.mainAccent.darker(0.35f));
             g.drawRoundedRectangle(bounds, corner, 1.5f);
         }
         else

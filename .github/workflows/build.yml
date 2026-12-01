@@ -28,6 +28,9 @@ jobs:
       - name: Build Release (VST3 & Standalone)
         run: cmake --build build --config Release -- /nr:false /m:1
 
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
       - name: Package Release Archive
         shell: pwsh
         run: |

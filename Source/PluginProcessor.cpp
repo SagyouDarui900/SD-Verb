@@ -1,50 +1,13 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "dsp/FactoryPresets.h"
+#include "dsp/RateTables.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace
-{
-struct FactoryPreset
-{
-    const char* name;
-    int algo;           // 0 = DENSE, 1 = METAL
-    float size;         // 10..100 %
-    float decay;        // 0.05..5.0 s
-    bool pdlySync;
-    float predelay;     // 0..100 ms
-    int pdlyRate;       // 0..5 (1/64, 1/32, 1/16T, 1/16, 1/8T, 1/8)
-    float damping;      // 0..100 %
-    float inHpf;        // 20..1000 Hz
-    float inLpf;        // 1000..20000 Hz
-    bool gateEnabled;
-    float gateThresh;   // -60..0 dB
-    bool gateSync;
-    float gateHold;     // 0..500 ms
-    int gateRate;       // 0..5 (1/32, 1/16, 1/8, 1/4, 1/16T, 1/8D)
-    float gateRel;      // 5..300 ms
-    float duckAmount;   // 0..100 %
-    bool lofiEnabled;
-    float width;        // 0..200 %
-    float mix;          // 0..100 %
-};
-
-constexpr FactoryPreset kFactoryPresets[] = {
-    { "Default (Init)",                 0, 35.0f, 0.80f, false, 10.0f, 1, 40.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 100.0f, 30.0f },
-    { "Main Lead - Tight Ducking",      0, 38.0f, 0.75f, false, 12.0f, 1, 35.0f, 220.0f, 11000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 55.0f, false, 115.0f, 28.0f },
-    { "Main Lead - 1/16 Gate",          0, 42.0f, 1.10f, false,  0.0f, 1, 30.0f, 250.0f, 12000.0f, true,  -28.0f, true,   80.0f, 1,  25.0f, 20.0f, false, 120.0f, 32.0f },
-    { "Harmony / Backing - Wide",       0, 55.0f, 1.15f, false, 18.0f, 1, 55.0f, 300.0f,  8500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 30.0f, false, 165.0f, 35.0f },
-    { "Vocal - Short Room + Duck",      0, 40.0f, 0.90f, false, 20.0f, 1, 45.0f, 180.0f,  9500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 45.0f, false, 110.0f, 26.0f },
-    { "Drum Snare - Gated Metal",       1, 52.0f, 1.60f, false,  5.0f, 1, 20.0f, 200.0f, 14000.0f, true,  -26.0f, false, 120.0f, 1,  35.0f,  0.0f, false, 135.0f, 38.0f },
-    { "Drum Kit - Tight Room",          0, 22.0f, 0.38f, false,  4.0f, 1, 50.0f, 160.0f,  9000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 15.0f, false,  90.0f, 20.0f },
-    { "SE / Synth Hit - Metallic Tail", 1, 78.0f, 2.40f, false, 15.0f, 1, 15.0f, 140.0f, 16000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 150.0f, 40.0f },
-    { "Main Lead - 1/16 Sync Pre-Delay",0, 36.0f, 0.65f, true,  10.0f, 3, 35.0f, 220.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 40.0f, false, 120.0f, 32.0f },
-    { "SE / Retro - Lo-Fi Metal",       1, 65.0f, 1.80f, false,  8.0f, 1, 30.0f, 240.0f, 10000.0f, true,  -28.0f, true,   80.0f, 2,  35.0f,  0.0f, true,  140.0f, 38.0f }
-};
-
-constexpr int kNumFactoryPresets = static_cast<int>(sizeof(kFactoryPresets) / sizeof(kFactoryPresets[0]));
-} // namespace
+using sdverb::kFactoryPresets;
+using sdverb::kNumFactoryPresets;
 
 SDVerbAudioProcessor::SDVerbAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -234,30 +197,12 @@ bool SDVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
 
 float SDVerbAudioProcessor::getRateBeats(int rateIndex) noexcept
 {
-    switch (rateIndex)
-    {
-        case 0: return 0.125f;          // 1/32
-        case 1: return 0.25f;           // 1/16
-        case 2: return 0.5f;            // 1/8
-        case 3: return 1.0f;            // 1/4
-        case 4: return 1.0f / 6.0f;     // 1/16T
-        case 5: return 0.75f;           // 1/8D
-        default: return 0.25f;
-    }
+    return sdverb::getRateBeats(rateIndex);
 }
 
 float SDVerbAudioProcessor::getPreDelayRateBeats(int rateIndex) noexcept
 {
-    switch (rateIndex)
-    {
-        case 0: return 0.0625f;         // 1/64
-        case 1: return 0.125f;          // 1/32
-        case 2: return 1.0f / 6.0f;     // 1/16T
-        case 3: return 0.25f;           // 1/16
-        case 4: return 1.0f / 3.0f;     // 1/8T
-        case 5: return 0.5f;            // 1/8
-        default: return 0.125f;
-    }
+    return sdverb::getPreDelayRateBeats(rateIndex);
 }
 
 void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -331,8 +276,10 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     for (int i = 0; i < numSamples; ++i)
     {
-        const float dryL = inL[i];
-        const float dryR = inR[i];
+        // Non-finite input guard: NaN / inf would poison the delay lines
+        // and filters, so replace them with silence (same idea as SD-Tune)
+        const float dryL = std::isfinite(inL[i]) ? inL[i] : 0.0f;
+        const float dryR = std::isfinite(inR[i]) ? inR[i] : 0.0f;
 
         const float curSize       = sizeSmooth.getNextValue();
         const float curDecay      = decaySmooth.getNextValue();
@@ -415,7 +362,16 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 double SDVerbAudioProcessor::getTailLengthSeconds() const
 {
     const float decay = (decayParam != nullptr) ? decayParam->load() : 0.80f;
-    const float pre   = (predelayParam != nullptr) ? predelayParam->load() * 0.001f : 0.01f;
+    float pre = (predelayParam != nullptr) ? predelayParam->load() * 0.001f : 0.01f;
+    if (pdlySyncParam != nullptr && pdlySyncParam->load() >= 0.5f && pdlyRateParam != nullptr)
+    {
+        const double bpm = lastBpmAtomic.load(std::memory_order_relaxed);
+        const double safeBpm = (bpm > 0.0) ? bpm : 120.0;
+        const float beats = getPreDelayRateBeats(static_cast<int>(pdlyRateParam->load()));
+        // Same formula as processBlock: beats -> ms, clamped to 500 ms
+        pre = std::clamp(static_cast<float>((60.0 / safeBpm) * static_cast<double>(beats) * 1000.0),
+                         0.0f, sdverb::FdnReverb::kMaxPreDelayMs) * 0.001f;
+    }
     return static_cast<double>(decay + pre + 0.1f);
 }
 

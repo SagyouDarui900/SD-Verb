@@ -342,7 +342,7 @@ private:
     {
         if (std::abs(x) < 1.0e-4f)
             return 0.0f;
-        constexpr float levels = 384.0f; // ~9.5-10 bit feedback quantization (trunc avoids limit cycles)
+        constexpr float levels = 384.0f; // ~8.6 bit feedback quantization (trunc avoids limit cycles)
         return std::trunc(x * levels) / levels;
     }
 
@@ -446,9 +446,11 @@ private:
             for (int i = 0; i < 4; ++i)
             {
                 const float baseL = static_cast<float>(kMetalCombBaseDelays[static_cast<size_t>(i)]);
-                const float baseR = baseL + static_cast<float>(kMetalRightOffsetSamples);
+                // Right-channel offset is a fixed time (23 samples at 44.1 kHz),
+                // independent of Size: only the base length scales with sizeFactor
                 const float lenL = std::max(1.0f, baseL * srRatio * sizeFactor);
-                const float lenR = std::max(1.0f, baseR * srRatio * sizeFactor);
+                const float lenR = std::max(1.0f, baseL * srRatio * sizeFactor
+                                                    + static_cast<float>(kMetalRightOffsetSamples) * srRatio);
                 cachedMetalCombLenL[static_cast<size_t>(i)] = lenL;
                 cachedMetalCombLenR[static_cast<size_t>(i)] = lenR;
                 cachedMetalCombGL[static_cast<size_t>(i)] = computeFeedbackGain(lenL, decaySec);
@@ -457,9 +459,9 @@ private:
             for (int i = 0; i < 2; ++i)
             {
                 const float baseL = static_cast<float>(kMetalAllpassBaseDelays[static_cast<size_t>(i)]);
-                const float baseR = baseL + static_cast<float>(kMetalRightOffsetSamples);
                 cachedMetalApLenL[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor);
-                cachedMetalApLenR[static_cast<size_t>(i)] = std::max(1.0f, baseR * srRatio * sizeFactor);
+                cachedMetalApLenR[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor
+                                                                            + static_cast<float>(kMetalRightOffsetSamples) * srRatio);
             }
         }
 

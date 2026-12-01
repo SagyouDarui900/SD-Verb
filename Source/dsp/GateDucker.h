@@ -77,7 +77,9 @@ public:
         if (!gateEnabled)
         {
             currentGateState = GateState::Bypass;
-            gateGain = 1.0f;
+            // Smooth back to 1.0 with the same 1.5 ms time constant as
+            // re-opening, so switching the gate off while shut does not click
+            gateGain = gateOpenAlpha * gateGain + (1.0f - gateOpenAlpha) * 1.0f;
             holdCounter = 0;
         }
         else
