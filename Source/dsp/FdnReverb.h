@@ -142,9 +142,91 @@ private:
 };
 
 /**
- * SD-Verb Dual-Algorithm Reverb Engine:
- *   Mode 0 (DENSE): 8ch Hadamard FDN (Ambience-inspired)
- *   Mode 1 (METAL): 4-parallel Comb + 2-series Allpass per channel (SH-1/Solidverb-inspired)
+ * Shared helpers for the reverb core and the convolution wet post-processor.
+ */
+// Feedback-loop quantization (~8.6 bit, trunc avoids limit cycles)
+inline float quantizeLoFi(float x) noexcept
+{
+    if (std::abs(x) < 1.0e-4f)
+        return 0.0f;
+    constexpr float levels = 384.0f;
+    return std::trunc(x * levels) / levels;
+}
+
+// One-pole low-pass coefficient for a damping percentage:
+// 0% -> 20 kHz, 100% -> 1 kHz (same curve as FdnReverb::getDampingAlpha)
+inline float dampingAlphaFor(float dampingPercent, double sampleRate) noexcept
+{
+    const float d = std::clamp(dampingPercent * 0.01f, 0.0f, 1.0f);
+    const float fDamp = 20000.0f * std::pow(0.05f, d);
+    return std::exp(-2.0f * 3.14159265358979323846f * fDamp / static_cast<float>(sampleRate));
+}
+
+/**
+ * Wet post-processor for the convolution path (no feedback loop there):
+ * a one-pole damping low-pass plus the same Lo-Fi sample-rate reduction
+ * and quantization used inside the FDN / Schroeder feedback loops.
+ * Allocation-free on the audio thread.
+ */
+struct ConvWetPost
+{
+    void prepare(double newSampleRate) noexcept
+    {
+        sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
+        lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        dampL.reset();
+        dampR.reset();
+        lofiCounter = 0;
+        lofiHoldL = 0.0f;
+        lofiHoldR = 0.0f;
+    }
+
+    inline void processSample(float inL, float inR, float dampAlpha, bool lofiEnabled,
+                              float& outL, float& outR) noexcept
+    {
+        float dL = dampL.process(inL, dampAlpha);
+        float dR = dampR.process(inR, dampAlpha);
+
+        if (lofiEnabled)
+        {
+            if (lofiCounter == 0)
+            {
+                lofiHoldL = quantizeLoFi(dL);
+                lofiHoldR = quantizeLoFi(dR);
+            }
+            if (++lofiCounter >= lofiHoldInterval)
+                lofiCounter = 0;
+            dL = lofiHoldL;
+            dR = lofiHoldR;
+        }
+
+        outL = dL;
+        outR = dR;
+    }
+
+private:
+    double sampleRate = 44100.0;
+    OnePoleLPF dampL, dampR;
+    int lofiHoldInterval = 3;
+    int lofiCounter = 0;
+    float lofiHoldL = 0.0f, lofiHoldR = 0.0f;
+};
+
+/**
+ * SD-Verb Reverb Engine:
+ *   Mode 0 (DENSE):   8ch Hadamard FDN (Ambience-inspired)
+ *   Mode 1 (METAL):   4-parallel Comb + 2-series Allpass per channel (SH-1/Solidverb-inspired)
+ *   Mode 2 (PLATE):   8ch Hadamard FDN with shorter, denser delay table (fast build-up, bright)
+ *   Mode 3 (MOD):     DENSE FDN with slow LFO modulation of the delay lengths
+ *   Mode 4 (SHIMMER): DENSE FDN with a pitch shifter in the feedback path
+ *   Mode 5 (SPRING):  4-parallel Comb + 4-series dispersive Allpass per channel (modulated)
+ *   Mode 6 (CONV):    marker only — the FDN core is bypassed, the processor runs
+ *                      juce::dsp::Convolution instead
  * Includes Pre-Delay and 2nd-order Butterworth Input HPF/LPF.
  */
 class FdnReverb
@@ -153,16 +235,27 @@ public:
     enum class Algorithm
     {
         Dense = 0,
-        Metal = 1
+        Metal = 1,
+        Plate = 2,
+        Mod = 3,
+        Shimmer = 4,
+        Spring = 5,
+        Conv = 6
     };
 
     static constexpr double kMaxSupportedSampleRate = 192000.0;
     static constexpr double kBaseSampleRate = 44100.0;
     static constexpr float kMaxPreDelayMs = 500.0f;
 
-    // 44.1 kHz base prime delay lengths for DENSE (8ch FDN)
+    // 44.1 kHz base prime delay lengths for DENSE / MOD / SHIMMER (8ch FDN)
     static constexpr std::array<int, 8> kDenseBaseDelays = {
         1117, 1277, 1451, 1627, 1811, 2017, 2237, 2473
+    };
+
+    // 44.1 kHz base prime delay lengths for PLATE (8ch FDN):
+    // shorter and more closely spaced than DENSE -> faster build-up, brighter tail
+    static constexpr std::array<int, 8> kPlateBaseDelays = {
+        613, 719, 839, 977, 1103, 1277, 1451, 1627
     };
 
     // 44.1 kHz base delay lengths for METAL (4 Comb + 2 Allpass)
@@ -174,6 +267,38 @@ public:
     };
     static constexpr int kMetalRightOffsetSamples = 23;
     static constexpr float kAllpassGain = 0.5f;
+
+    // 44.1 kHz base delay lengths for SPRING (4 Comb + 4 dispersive Allpass)
+    static constexpr std::array<int, 4> kSpringCombBaseDelays = {
+        811, 977, 1153, 1327
+    };
+    static constexpr std::array<int, 4> kSpringAllpassBaseDelays = {
+        89, 179, 281, 401
+    };
+    // Right-channel offset (fixed time, 23 samples at 44.1 kHz) decorrelates L/R
+    static constexpr int kSpringRightOffsetSamples = 23;
+    // SPRING allpass delay modulation: +/-3 samples at 0.4 Hz (the "drip")
+    static constexpr float kSpringModDepthSamples = 3.0f;
+    static constexpr float kSpringModRateHz = 0.4f;
+
+    // MOD: delay modulation rate is fixed, depth comes from the parameter
+    static constexpr float kModRateHz = 0.3f;
+    static constexpr float kModMaxDepthSamples = 8.0f;
+
+    // SHIMMER: modulated-delay pitch shifter in the feedback path.
+    // The parameter maps 0-100% to a gain of 0..kShimMaxFeedbackGain, but the
+    // effective gain is capped inside processFdn (see below): the FDN's
+    // resonant peaks grow as the line feedback gains approach 1, so the
+    // shifter gain must shrink with the decay or the outer loop runs away.
+    static constexpr float kShimBaseDelaySamples = 2048.0f;
+    static constexpr float kShimMaxFeedbackGain = 0.5f;
+    // Stability factor for the shimmer outer loop (see processFdn):
+    // effectiveShimGain = min(shimGain, kShimStabilityFactor * (1 - maxLineGain)).
+    // Measured with an impulse sweep (decay 0.3-4 s, size 100%, +12 semitones):
+    // the loop goes unstable at shimGain 0.25-0.5 (decay 0.3 s), 0.10-0.15
+    // (decay 1 s), 0.05-0.10 (decay 2 s and 4 s). A factor of 0.2 keeps the
+    // effective gain 1.4-2.7x below those thresholds at every decay.
+    static constexpr float kShimStabilityFactor = 0.2f;
 
     void prepare(double newSampleRate)
     {
@@ -188,8 +313,29 @@ public:
 
         for (int i = 0; i < 8; ++i)
         {
+            // FDN lines must hold the longest base table (DENSE) at full size
             const int maxLen = static_cast<int>(std::ceil(kDenseBaseDelays[static_cast<size_t>(i)] * maxRatio)) + 16;
-            denseDelays[static_cast<size_t>(i)].allocate(maxLen);
+            fdnDelays[static_cast<size_t>(i)].allocate(maxLen);
+        }
+
+        {
+            const int maxLen = static_cast<int>(std::ceil(kShimBaseDelaySamples * maxRatio)) + 16;
+            shimDelayL.allocate(maxLen);
+            shimDelayR.allocate(maxLen);
+        }
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const int maxLen = static_cast<int>(std::ceil((kSpringCombBaseDelays[static_cast<size_t>(i)] + kSpringRightOffsetSamples) * maxRatio)) + 16;
+            springCombL[static_cast<size_t>(i)].allocate(maxLen);
+            springCombR[static_cast<size_t>(i)].allocate(maxLen);
+        }
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const int maxLen = static_cast<int>(std::ceil((kSpringAllpassBaseDelays[static_cast<size_t>(i)] + kSpringRightOffsetSamples) * maxRatio)) + 16;
+            springAllpassL[static_cast<size_t>(i)].allocate(maxLen);
+            springAllpassR[static_cast<size_t>(i)].allocate(maxLen);
         }
 
         for (int i = 0; i < 4; ++i)
@@ -209,10 +355,13 @@ public:
         lastHpfHz = -1.0f;
         lastLpfHz = -1.0f;
         lastDampingPercent = -1.0f;
-        lastDenseSizeFactor = -1.0f;
-        lastDenseDecaySec = -1.0f;
+        lastFdnSizeFactor = -1.0f;
+        lastFdnDecaySec = -1.0f;
+        cachedFdnTable = nullptr;
         lastMetalSizeFactor = -1.0f;
         lastMetalDecaySec = -1.0f;
+        lastSpringSizeFactor = -1.0f;
+        lastSpringDecaySec = -1.0f;
 
         lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
 
@@ -233,8 +382,25 @@ public:
 
     void resetReverbState() noexcept
     {
-        for (auto& d : denseDelays) d.reset();
-        for (auto& f : denseDamp) f.reset();
+        for (auto& d : fdnDelays) d.reset();
+        for (auto& f : fdnDamp) f.reset();
+
+        shimDelayL.reset();
+        shimDelayR.reset();
+        shimPhase = 0.0f;
+        shimFbL = 0.0f;
+        shimFbR = 0.0f;
+        for (int i = 0; i < 8; ++i)
+            modPhase[static_cast<size_t>(i)] = static_cast<float>(i) * 2.39996322972865332f;
+
+        for (auto& d : springCombL) d.reset();
+        for (auto& d : springCombR) d.reset();
+        for (auto& f : springDampL) f.reset();
+        for (auto& f : springDampR) f.reset();
+        for (auto& ap : springAllpassL) ap.reset();
+        for (auto& ap : springAllpassR) ap.reset();
+        for (int i = 0; i < 4; ++i)
+            springModPhase[static_cast<size_t>(i)] = static_cast<float>(i) * 2.39996322972865332f;
 
         for (auto& d : metalCombL) d.reset();
         for (auto& d : metalCombR) d.reset();
@@ -243,11 +409,14 @@ public:
         for (auto& ap : metalAllpassL) ap.reset();
         for (auto& ap : metalAllpassR) ap.reset();
 
-        lofiCounterDense = 0;
-        lofiHoldDense.fill(0.0f);
+        lofiCounterFdn = 0;
+        lofiHoldFdn.fill(0.0f);
         lofiCounterMetal = 0;
         lofiHoldMetalL.fill(0.0f);
         lofiHoldMetalR.fill(0.0f);
+        lofiCounterSpring = 0;
+        lofiHoldSpringL.fill(0.0f);
+        lofiHoldSpringR.fill(0.0f);
     }
 
     void setAlgorithm(Algorithm newAlgo) noexcept
@@ -280,22 +449,18 @@ public:
         if (std::abs(dampingPercent - lastDampingPercent) > 1.0e-4f)
         {
             lastDampingPercent = dampingPercent;
-            const float d = std::clamp(dampingPercent * 0.01f, 0.0f, 1.0f);
-            const float fDamp = 20000.0f * std::pow(0.05f, d);
-            cachedDampAlpha = std::exp(-2.0f * 3.14159265358979323846f * fDamp / static_cast<float>(sampleRate));
+            cachedDampAlpha = dampingAlphaFor(dampingPercent, sampleRate);
         }
         return cachedDampAlpha;
     }
 
     /**
-     * Process a single stereo sample through Pre-Delay -> Input HPF/LPF -> Reverb Core.
-     * Outputs pure Wet stereo signal in (outL, outR).
+     * Input stage only (Pre-Delay -> Input HPF/LPF). The convolution path in the
+     * processor runs this per sample and feeds the result into the convolver;
+     * processSample() runs it and then dispatches to the FDN / Schroeder core.
      */
-    inline void processSample(float inL, float inR,
-                              float preDelayMs, float sizePercent,
-                              float decaySec, float dampingPercent,
-                              bool lofiEnabled,
-                              float& outL, float& outR) noexcept
+    inline void processInputStage(float inL, float inR, float preDelayMs,
+                                  float& outL, float& outR) noexcept
     {
         // 1. Pre-Delay (read-before-write with continuous linear interpolation down to 0 ms)
         const float clampedPreDelayMs = std::clamp(preDelayMs, 0.0f, kMaxPreDelayMs);
@@ -318,8 +483,28 @@ public:
         preDelayR.push(inR);
 
         // 2. Input HPF -> LPF
-        const float filtL = lpfL.process(hpfL.process(pdL));
-        const float filtR = lpfR.process(hpfR.process(pdR));
+        outL = lpfL.process(hpfL.process(pdL));
+        outR = lpfR.process(hpfR.process(pdR));
+    }
+
+    /**
+     * Process a single stereo sample through Pre-Delay -> Input HPF/LPF -> Reverb Core.
+     * Outputs pure Wet stereo signal in (outL, outR).
+     * modDepthPercent / shimAmountPercent / shimRatio are only used by MOD and
+     * SHIMMER; the defaults (0) make MOD and SHIMMER behave like DENSE.
+     * CONV outputs silence here: the processor handles convolution separately.
+     */
+    inline void processSample(float inL, float inR,
+                              float preDelayMs, float sizePercent,
+                              float decaySec, float dampingPercent,
+                              bool lofiEnabled,
+                              float& outL, float& outR,
+                              float modDepthPercent = 0.0f,
+                              float shimAmountPercent = 0.0f,
+                              float shimRatio = 2.0f) noexcept
+    {
+        float filtL = 0.0f, filtR = 0.0f;
+        processInputStage(inL, inR, preDelayMs, filtL, filtR);
 
         // 3. Common damping coefficient & size/decay parameters
         const float dampAlpha = getDampingAlpha(dampingPercent);
@@ -327,66 +512,110 @@ public:
         const float safeDecay = std::max(0.05f, decaySec);
         const float srRatio = static_cast<float>(sampleRate / kBaseSampleRate);
 
-        if (currentAlgo == Algorithm::Dense)
+        switch (currentAlgo)
         {
-            processDense(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
-        }
-        else
-        {
-            processMetal(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
+            case Algorithm::Dense:
+                processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR);
+                break;
+            case Algorithm::Plate:
+                processFdn(filtL, filtR, kPlateBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR);
+                break;
+            case Algorithm::Mod:
+                processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled,
+                           std::clamp(modDepthPercent * 0.01f, 0.0f, 1.0f) * kModMaxDepthSamples,
+                           0.0f, 2.0f, outL, outR);
+                break;
+            case Algorithm::Shimmer:
+                processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled, 0.0f,
+                           std::clamp(shimAmountPercent * 0.01f, 0.0f, 1.0f) * kShimMaxFeedbackGain,
+                           shimRatio, outL, outR);
+                break;
+            case Algorithm::Metal:
+                processMetal(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
+                break;
+            case Algorithm::Spring:
+                processSpring(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
+                break;
+            case Algorithm::Conv:
+            default:
+                outL = 0.0f;
+                outR = 0.0f;
+                break;
         }
     }
 
 private:
-    static inline float quantizeLoFi(float x) noexcept
-    {
-        if (std::abs(x) < 1.0e-4f)
-            return 0.0f;
-        constexpr float levels = 384.0f; // ~8.6 bit feedback quantization (trunc avoids limit cycles)
-        return std::trunc(x * levels) / levels;
-    }
-
     inline float computeFeedbackGain(float delaySamples, float decaySec) const noexcept
     {
         const float tau = delaySamples / static_cast<float>(sampleRate);
         return std::pow(10.0f, -3.0f * tau / decaySec);
     }
 
-    inline void processDense(float inL, float inR,
-                             float sizeFactor, float decaySec, float dampAlpha, float srRatio,
-                             bool lofiEnabled,
-                             float& outL, float& outR) noexcept
+    /**
+     * 8ch Hadamard FDN shared by DENSE / PLATE / MOD / SHIMMER.
+     * baseDelays selects the delay table (DENSE or PLATE).
+     * modDepthSamples > 0 modulates each line's read position with a 0.3 Hz LFO
+     * (MOD; phases are spread by the golden angle).
+     * shimGain > 0 feeds the pitch-shifted wet output back into the network
+     * (SHIMMER; shimRatio is the pitch ratio, e.g. 2.0 for +12 semitones).
+     */
+    inline void processFdn(float inL, float inR,
+                           const std::array<int, 8>& baseDelays,
+                           float sizeFactor, float decaySec, float dampAlpha, float srRatio,
+                           bool lofiEnabled,
+                           float modDepthSamples, float shimGain, float shimRatio,
+                           float& outL, float& outR) noexcept
     {
-        if (std::abs(sizeFactor - lastDenseSizeFactor) > 1.0e-5f
-            || std::abs(decaySec - lastDenseDecaySec) > 1.0e-5f)
+        if (std::abs(sizeFactor - lastFdnSizeFactor) > 1.0e-5f
+            || std::abs(decaySec - lastFdnDecaySec) > 1.0e-5f
+            || cachedFdnTable != &baseDelays)
         {
-            lastDenseSizeFactor = sizeFactor;
-            lastDenseDecaySec = decaySec;
+            lastFdnSizeFactor = sizeFactor;
+            lastFdnDecaySec = decaySec;
+            cachedFdnTable = &baseDelays;
             for (int i = 0; i < 8; ++i)
             {
-                const float len = std::max(1.0f, static_cast<float>(kDenseBaseDelays[static_cast<size_t>(i)]) * srRatio * sizeFactor);
-                cachedDenseLen[static_cast<size_t>(i)] = len;
-                cachedDenseG[static_cast<size_t>(i)] = computeFeedbackGain(len, decaySec);
+                const float len = std::max(1.0f, static_cast<float>(baseDelays[static_cast<size_t>(i)]) * srRatio * sizeFactor);
+                cachedFdnLen[static_cast<size_t>(i)] = len;
+                cachedFdnG[static_cast<size_t>(i)] = computeFeedbackGain(len, decaySec);
+            }
+        }
+
+        if (modDepthSamples > 0.0f)
+        {
+            const float phaseStep = 2.0f * 3.14159265358979323846f * kModRateHz / static_cast<float>(sampleRate);
+            for (int i = 0; i < 8; ++i)
+            {
+                modPhase[static_cast<size_t>(i)] += phaseStep;
+                if (modPhase[static_cast<size_t>(i)] >= 2.0f * 3.14159265358979323846f)
+                    modPhase[static_cast<size_t>(i)] -= 2.0f * 3.14159265358979323846f;
             }
         }
 
         std::array<float, 8> dOut {};
         for (int i = 0; i < 8; ++i)
         {
-            const float raw = denseDelays[static_cast<size_t>(i)].readLinear(cachedDenseLen[static_cast<size_t>(i)]);
-            dOut[static_cast<size_t>(i)] = denseDamp[static_cast<size_t>(i)].process(raw, dampAlpha);
+            float readPos = cachedFdnLen[static_cast<size_t>(i)];
+            if (modDepthSamples > 0.0f)
+                readPos += modDepthSamples * std::sin(modPhase[static_cast<size_t>(i)]);
+            const float raw = fdnDelays[static_cast<size_t>(i)].readLinear(readPos);
+            dOut[static_cast<size_t>(i)] = fdnDamp[static_cast<size_t>(i)].process(raw, dampAlpha);
         }
 
         if (lofiEnabled)
         {
-            if (lofiCounterDense == 0)
+            if (lofiCounterFdn == 0)
             {
                 for (int i = 0; i < 8; ++i)
-                    lofiHoldDense[static_cast<size_t>(i)] = quantizeLoFi(dOut[static_cast<size_t>(i)]);
+                    lofiHoldFdn[static_cast<size_t>(i)] = quantizeLoFi(dOut[static_cast<size_t>(i)]);
             }
-            if (++lofiCounterDense >= lofiHoldInterval)
-                lofiCounterDense = 0;
-            dOut = lofiHoldDense;
+            if (++lofiCounterFdn >= lofiHoldInterval)
+                lofiCounterFdn = 0;
+            dOut = lofiHoldFdn;
         }
 
         // 8-point Fast Walsh-Hadamard Transform (FWHT)
@@ -422,15 +651,58 @@ private:
         constexpr float invSqrt8 = 0.35355339059327376220f; // 1 / sqrt(8)
         for (int i = 0; i < 8; ++i)
         {
-            const float g = cachedDenseG[static_cast<size_t>(i)];
-            const float inj = (i % 2 == 0) ? inL : inR;
+            const float g = cachedFdnG[static_cast<size_t>(i)];
+            // Even lines take the left input, odd lines the right input;
+            // SHIMMER adds the pitch-shifted feedback of the same channel
+            const float inj = (i % 2 == 0) ? (inL + shimFbL) : (inR + shimFbR);
             const float dIn = inj + g * (invSqrt8 * h[static_cast<size_t>(i)]);
-            denseDelays[static_cast<size_t>(i)].push(dIn);
+            fdnDelays[static_cast<size_t>(i)].push(dIn);
         }
 
         // L = 0.5 * sum(even), R = 0.5 * sum(odd)
         outL = 0.5f * (dOut[0] + dOut[2] + dOut[4] + dOut[6]);
         outR = 0.5f * (dOut[1] + dOut[3] + dOut[5] + dOut[7]);
+
+        if (shimGain > 0.0f)
+        {
+            // Stability cap for the shimmer outer loop: the FDN's resonant peaks
+            // grow with the line feedback gains, so the shifter gain is scaled
+            // down as the largest line gain approaches 1. Without this the loop
+            // runs away at long decays (see kShimStabilityFactor).
+            float maxLineGain = 0.0f;
+            for (int i = 0; i < 8; ++i)
+                maxLineGain = std::max(maxLineGain, cachedFdnG[static_cast<size_t>(i)]);
+            const float safeShimGain = std::min(shimGain, kShimStabilityFactor * (1.0f - maxLineGain));
+
+            // Two alternating taps with a raised-cosine crossfade: as the phase
+            // advances, each tap's delay sweeps from L down to 0, so the output
+            // plays the input faster -> pitch rises by shimRatio.
+            const float shimLen = kShimBaseDelaySamples * srRatio;
+            shimDelayL.push(outL);
+            shimDelayR.push(outR);
+
+            const float phase = shimPhase;
+            const float phaseB = phase + 0.5f;
+            const float fracB = phaseB - std::floor(phaseB);
+            const float wA = 0.5f - 0.5f * std::cos(2.0f * 3.14159265358979323846f * phase);
+            const float wB = 0.5f - 0.5f * std::cos(2.0f * 3.14159265358979323846f * fracB);
+            const float dA = shimLen * (1.0f - phase);
+            const float dB = shimLen * (1.0f - fracB);
+
+            const float shiftedL = wA * shimDelayL.readLinear(dA) + wB * shimDelayL.readLinear(dB);
+            const float shiftedR = wA * shimDelayR.readLinear(dA) + wB * shimDelayR.readLinear(dB);
+            shimFbL = safeShimGain * shiftedL;
+            shimFbR = safeShimGain * shiftedR;
+
+            shimPhase += (shimRatio - 1.0f) / shimLen;
+            if (shimPhase >= 1.0f)
+                shimPhase -= 1.0f;
+        }
+        else
+        {
+            shimFbL = 0.0f;
+            shimFbR = 0.0f;
+        }
     }
 
     inline void processMetal(float inL, float inR,
@@ -528,6 +800,116 @@ private:
         outR = sigR;
     }
 
+    /**
+     * SPRING: 4 parallel feedback combs per channel + 4 series dispersive
+     * allpasses per channel. The allpass delay lengths are modulated by a slow
+     * 0.4 Hz LFO (+/-3 samples) for the drippy spring character. The comb
+     * feedback gains use the same RT60 formula as the other cores, so the
+     * tail decay tracks Decay; the allpass chain adds only delay, not gain.
+     */
+    inline void processSpring(float inL, float inR,
+                              float sizeFactor, float decaySec, float dampAlpha, float srRatio,
+                              bool lofiEnabled,
+                              float& outL, float& outR) noexcept
+    {
+        if (std::abs(sizeFactor - lastSpringSizeFactor) > 1.0e-5f
+            || std::abs(decaySec - lastSpringDecaySec) > 1.0e-5f)
+        {
+            lastSpringSizeFactor = sizeFactor;
+            lastSpringDecaySec = decaySec;
+            for (int i = 0; i < 4; ++i)
+            {
+                const float baseL = static_cast<float>(kSpringCombBaseDelays[static_cast<size_t>(i)]);
+                const float lenL = std::max(1.0f, baseL * srRatio * sizeFactor);
+                const float lenR = std::max(1.0f, baseL * srRatio * sizeFactor
+                                                    + static_cast<float>(kSpringRightOffsetSamples) * srRatio);
+                cachedSpringCombLenL[static_cast<size_t>(i)] = lenL;
+                cachedSpringCombLenR[static_cast<size_t>(i)] = lenR;
+                cachedSpringCombGL[static_cast<size_t>(i)] = computeFeedbackGain(lenL, decaySec);
+                cachedSpringCombGR[static_cast<size_t>(i)] = computeFeedbackGain(lenR, decaySec);
+            }
+            for (int i = 0; i < 4; ++i)
+            {
+                const float baseL = static_cast<float>(kSpringAllpassBaseDelays[static_cast<size_t>(i)]);
+                cachedSpringApLenL[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor);
+                cachedSpringApLenR[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor
+                                                                             + static_cast<float>(kSpringRightOffsetSamples) * srRatio);
+            }
+        }
+
+        // Advance the allpass modulation phases (0.4 Hz, golden-angle spread)
+        const float phaseStep = 2.0f * 3.14159265358979323846f * kSpringModRateHz / static_cast<float>(sampleRate);
+        for (int i = 0; i < 4; ++i)
+        {
+            springModPhase[static_cast<size_t>(i)] += phaseStep;
+            if (springModPhase[static_cast<size_t>(i)] >= 2.0f * 3.14159265358979323846f)
+                springModPhase[static_cast<size_t>(i)] -= 2.0f * 3.14159265358979323846f;
+        }
+
+        float sumL = 0.0f;
+        float sumR = 0.0f;
+
+        // 4 parallel feedback comb filters per channel
+        const bool updateLofiSpring = (lofiEnabled && lofiCounterSpring == 0);
+        for (int i = 0; i < 4; ++i)
+        {
+            const float lenL = cachedSpringCombLenL[static_cast<size_t>(i)];
+            const float lenR = cachedSpringCombLenR[static_cast<size_t>(i)];
+
+            float cOutL = springCombL[static_cast<size_t>(i)].readLinear(lenL);
+            float cOutR = springCombR[static_cast<size_t>(i)].readLinear(lenR);
+
+            float dampL = springDampL[static_cast<size_t>(i)].process(cOutL, dampAlpha);
+            float dampR = springDampR[static_cast<size_t>(i)].process(cOutR, dampAlpha);
+
+            if (lofiEnabled)
+            {
+                if (updateLofiSpring)
+                {
+                    lofiHoldSpringL[static_cast<size_t>(i)] = quantizeLoFi(dampL);
+                    lofiHoldSpringR[static_cast<size_t>(i)] = quantizeLoFi(dampR);
+                }
+                dampL = lofiHoldSpringL[static_cast<size_t>(i)];
+                dampR = lofiHoldSpringR[static_cast<size_t>(i)];
+                cOutL = dampL;
+                cOutR = dampR;
+            }
+
+            springCombL[static_cast<size_t>(i)].push(inL + cachedSpringCombGL[static_cast<size_t>(i)] * dampL);
+            springCombR[static_cast<size_t>(i)].push(inR + cachedSpringCombGR[static_cast<size_t>(i)] * dampR);
+
+            sumL += cOutL;
+            sumR += cOutR;
+        }
+        if (lofiEnabled && ++lofiCounterSpring >= lofiHoldInterval)
+            lofiCounterSpring = 0;
+
+        // Gain-matched normalization for 4 parallel combs (same as METAL)
+        float sigL = sumL * 0.38f;
+        float sigR = sumR * 0.38f;
+
+        // 4 series dispersive allpass filters per channel (delay modulated)
+        for (int i = 0; i < 4; ++i)
+        {
+            const float mod = kSpringModDepthSamples * std::sin(springModPhase[static_cast<size_t>(i)]);
+            const float lenL = cachedSpringApLenL[static_cast<size_t>(i)] + mod;
+            const float lenR = cachedSpringApLenR[static_cast<size_t>(i)] + mod;
+
+            const float bufOutL = springAllpassL[static_cast<size_t>(i)].readLinear(lenL);
+            const float vL = sigL + kAllpassGain * bufOutL;
+            springAllpassL[static_cast<size_t>(i)].push(vL);
+            sigL = bufOutL - kAllpassGain * vL;
+
+            const float bufOutR = springAllpassR[static_cast<size_t>(i)].readLinear(lenR);
+            const float vR = sigR + kAllpassGain * bufOutR;
+            springAllpassR[static_cast<size_t>(i)].push(vR);
+            sigR = bufOutR - kAllpassGain * vR;
+        }
+
+        outL = sigL;
+        outR = sigR;
+    }
+
     double sampleRate = 44100.0;
     Algorithm currentAlgo = Algorithm::Dense;
 
@@ -541,13 +923,41 @@ private:
     float lastDampingPercent = -1.0f;
     float cachedDampAlpha = 0.5f;
 
-    // DENSE state & coefficient cache
-    std::array<DelayLine, 8> denseDelays;
-    std::array<OnePoleLPF, 8> denseDamp;
-    float lastDenseSizeFactor = -1.0f;
-    float lastDenseDecaySec = -1.0f;
-    std::array<float, 8> cachedDenseLen {};
-    std::array<float, 8> cachedDenseG {};
+    // FDN state & coefficient cache (shared by DENSE / PLATE / MOD / SHIMMER)
+    std::array<DelayLine, 8> fdnDelays;
+    std::array<OnePoleLPF, 8> fdnDamp;
+    float lastFdnSizeFactor = -1.0f;
+    float lastFdnDecaySec = -1.0f;
+    const std::array<int, 8>* cachedFdnTable = nullptr;
+    std::array<float, 8> cachedFdnLen {};
+    std::array<float, 8> cachedFdnG {};
+
+    // MOD state: per-line LFO phase (golden-angle spread)
+    std::array<float, 8> modPhase {};
+
+    // SHIMMER state: modulated-delay pitch shifter in the feedback path
+    DelayLine shimDelayL;
+    DelayLine shimDelayR;
+    float shimPhase = 0.0f;
+    float shimFbL = 0.0f;
+    float shimFbR = 0.0f;
+
+    // SPRING state & coefficient cache
+    std::array<DelayLine, 4> springCombL;
+    std::array<DelayLine, 4> springCombR;
+    std::array<OnePoleLPF, 4> springDampL;
+    std::array<OnePoleLPF, 4> springDampR;
+    std::array<DelayLine, 4> springAllpassL;
+    std::array<DelayLine, 4> springAllpassR;
+    std::array<float, 4> springModPhase {};
+    float lastSpringSizeFactor = -1.0f;
+    float lastSpringDecaySec = -1.0f;
+    std::array<float, 4> cachedSpringCombLenL {};
+    std::array<float, 4> cachedSpringCombLenR {};
+    std::array<float, 4> cachedSpringCombGL {};
+    std::array<float, 4> cachedSpringCombGR {};
+    std::array<float, 4> cachedSpringApLenL {};
+    std::array<float, 4> cachedSpringApLenR {};
 
     // METAL state & coefficient cache
     std::array<DelayLine, 4> metalCombL;
@@ -567,11 +977,14 @@ private:
 
     // Feedback Lo-Fi state
     int lofiHoldInterval = 3;
-    int lofiCounterDense = 0;
-    std::array<float, 8> lofiHoldDense {};
+    int lofiCounterFdn = 0;
+    std::array<float, 8> lofiHoldFdn {};
     int lofiCounterMetal = 0;
     std::array<float, 4> lofiHoldMetalL {};
     std::array<float, 4> lofiHoldMetalR {};
+    int lofiCounterSpring = 0;
+    std::array<float, 4> lofiHoldSpringL {};
+    std::array<float, 4> lofiHoldSpringR {};
 };
 
 } // namespace sdverb

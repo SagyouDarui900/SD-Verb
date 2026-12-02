@@ -5,7 +5,7 @@
 namespace
 {
 constexpr int kBaseWidth  = 720;
-constexpr int kBaseHeight = 410;
+constexpr int kBaseHeight = 470;
 constexpr int kVisHeight  = 172;
 
 void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
@@ -51,13 +51,13 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     isDarkTheme = (savedTheme & 1) != 0;
     isCyanTheme = (savedTheme & 2) != 0;
 
-    // Aspect-ratio locked resizing (540x308 .. 1440x820)
+    // Aspect-ratio locked resizing (540x353 .. 1440x940)
     setResizable(true, true);
     if (auto* boundsConstrainer = getConstrainer())
     {
         boundsConstrainer->setFixedAspectRatio(static_cast<double>(kBaseWidth) / static_cast<double>(kBaseHeight));
-        boundsConstrainer->setMinimumSize(540, 308);
-        boundsConstrainer->setMaximumSize(1440, 820);
+        boundsConstrainer->setMinimumSize(540, 353);
+        boundsConstrainer->setMaximumSize(1440, 940);
     }
     setSize(kBaseWidth, kBaseHeight);
 
@@ -95,19 +95,15 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         applyTheme();
     };
 
-    // Column 1: SPACE CORE (DENSE / METAL segmented toggle)
-    addAndMakeVisible(denseModeButton);
-    addAndMakeVisible(metalModeButton);
-    denseModeButton.onClick = [this]
+    // Column 1: SPACE CORE (7-mode selector)
+    addAndMakeVisible(modeBox);
+    for (int i = 0; i < 7; ++i)
     {
-        if (auto* param = audioProcessor.getAPVTS().getParameter("algo"))
-            param->setValueNotifyingHost(0.0f);
-    };
-    metalModeButton.onClick = [this]
-    {
-        if (auto* param = audioProcessor.getAPVTS().getParameter("algo"))
-            param->setValueNotifyingHost(1.0f);
-    };
+        static const char* kModeNames[7] = { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV" };
+        modeBox.addItem(kModeNames[i], i + 1);
+    }
+    modeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "algo", modeBox);
 
     setupKnob(sizeKnob, "size", "SIZE",
               [](double v) { return juce::String(v, 1) + " %"; },
@@ -139,6 +135,70 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     setupKnob(dampingKnob, "damping", "DAMPING",
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
+
+    // Mode-specific row 3 (only one mode's controls are visible at a time)
+    setupKnob(modDepthKnob, "mod_depth", "MOD",
+              [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+    setupKnob(shimAmountKnob, "shim_amount", "SHIMMER",
+              [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+    setupKnob(shimIntervalKnob, "shim_interval", "SHIM INT",
+              [](double v)
+              {
+                  static const char* kIntervals[3] = { "+12", "+7", "+19" };
+                  const int idx = juce::jlimit(0, 2, static_cast<int>(std::round(v)));
+                  return juce::String(kIntervals[idx]);
+              },
+              [](const juce::String& text) -> double
+              {
+                  static const char* kIntervals[3] = { "+12", "+7", "+19" };
+                  const auto trimmed = text.trim();
+                  for (int i = 0; i < 3; ++i)
+                  {
+                      if (trimmed.equalsIgnoreCase(kIntervals[i]))
+                          return static_cast<double>(i);
+                  }
+                  return trimmed.getDoubleValue();
+              });
+
+    // CONV: IR selector + file load + reverse toggle
+    irSelectLabel.setText("IR", juce::dontSendNotification);
+    irSelectLabel.setJustificationType(juce::Justification::centred);
+    irSelectLabel.setFont(lookAndFeel.getNumericFontOptions(11.5f));
+    addAndMakeVisible(irSelectLabel);
+
+    addAndMakeVisible(irSelectBox);
+    irSelectBox.addItem("Room", 1);
+    irSelectBox.addItem("Plate", 2);
+    irSelectBox.addItem("Hall", 3);
+    irSelectBox.addItem("User File", 4);
+    irSelectAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "ir_select", irSelectBox);
+
+    addAndMakeVisible(irLoadButton);
+    irLoadButton.onClick = [this]
+    {
+        irFileChooser = std::make_unique<juce::FileChooser>(
+            "Load Impulse Response", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+        irFileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [safeThis = juce::Component::SafePointer<SDVerbAudioProcessorEditor>(this)](const juce::FileChooser& chooser)
+            {
+                if (safeThis == nullptr)
+                    return;
+                const auto file = chooser.getResult();
+                if (file.existsAsFile())
+                {
+                    safeThis->audioProcessor.loadUserIrFile(file);
+                    safeThis->updateSidebarReadouts();
+                }
+            });
+    };
+
+    addAndMakeVisible(irReverseButton);
+    irReverseButton.setClickingTogglesState(true);
+    irReverseAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        audioProcessor.getAPVTS(), "ir_reverse", irReverseButton);
 
     // Column 2: GATE & DUCKING
     addAndMakeVisible(gateActiveButton);
@@ -214,7 +274,8 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     // Listen to parameter changes for Shape Guide & Toggle labels
     for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
-                            "lofi_enabled", "width" })
+                            "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
+                            "ir_select", "ir_reverse" })
     {
         audioProcessor.getAPVTS().addParameterListener(id, this);
     }
@@ -230,6 +291,7 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     stopTimer();
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
+                      &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider })
     {
@@ -238,7 +300,8 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
 
     for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
-                            "lofi_enabled", "width" })
+                            "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
+                            "ir_select", "ir_reverse" })
     {
         audioProcessor.getAPVTS().removeParameterListener(id, this);
     }
@@ -334,9 +397,31 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
 {
     auto& apvts = audioProcessor.getAPVTS();
 
-    const bool isMetal = apvts.getRawParameterValue("algo")->load() >= 0.5f;
-    denseModeButton.setToggleState(!isMetal, juce::dontSendNotification);
-    metalModeButton.setToggleState(isMetal, juce::dontSendNotification);
+    const int algoIdx = static_cast<int>(apvts.getRawParameterValue("algo")->load());
+    lastAlgoIdx = algoIdx;
+
+    // Mode-specific row 3: only the active mode's controls are shown
+    const bool isMod = (algoIdx == 3);
+    const bool isShimmer = (algoIdx == 4);
+    const bool isConv = (algoIdx == 6);
+    modDepthKnob.slider.setVisible(isMod);
+    modDepthKnob.label.setVisible(isMod);
+    shimAmountKnob.slider.setVisible(isShimmer);
+    shimAmountKnob.label.setVisible(isShimmer);
+    shimIntervalKnob.slider.setVisible(isShimmer);
+    shimIntervalKnob.label.setVisible(isShimmer);
+    irSelectLabel.setVisible(isConv);
+    irSelectBox.setVisible(isConv);
+    irLoadButton.setVisible(isConv);
+    irReverseButton.setVisible(isConv);
+
+    const bool irReverseOn = apvts.getRawParameterValue("ir_reverse")->load() >= 0.5f;
+    irReverseButton.setButtonText(irReverseOn ? "REVERSE: ON" : "REVERSE: OFF");
+
+    if (isConv)
+        lastIrName = audioProcessor.getCurrentIrDisplayName();
+    else
+        lastIrName.clear();
 
     const bool gateOn = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
     gateActiveButton.setButtonText(gateOn ? "GATE ON" : "GATE OFF");
@@ -409,6 +494,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
 
     const auto& pal = lookAndFeel.getCurrentPalette();
     for (auto* lbl : { &sizeKnob.label, &decayKnob.label, &predelayKnob.label, &predelayRateKnob.label, &dampingKnob.label,
+                       &modDepthKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &irSelectLabel,
                        &gateThreshKnob.label, &gateHoldKnob.label, &gateRateKnob.label, &gateRelKnob.label, &duckingKnob.label,
                        &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label })
     {
@@ -416,6 +502,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
     }
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
+                      &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider })
     {
@@ -427,6 +514,12 @@ void SDVerbAudioProcessorEditor::applyTheme()
     presetBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     presetBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
     presetBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    modeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    modeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    modeBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    irSelectBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    irSelectBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    irSelectBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
     repaint();
 }
 
@@ -632,7 +725,7 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
                      juce::Justification::centredLeft, 1);
 
     g.setFont(lookAndFeel.getNumericFontOptions(10.8f * scaleY));
-    g.drawFittedText("SHORT & GATE", juce::Rectangle<int>(juce::roundToInt(12.0f * scaleX), juce::roundToInt(41.0f * scaleY),
+    g.drawFittedText("VERB & GATE", juce::Rectangle<int>(juce::roundToInt(12.0f * scaleX), juce::roundToInt(41.0f * scaleY),
                                                           juce::roundToInt(sidebarW - 24.0f * scaleX), juce::roundToInt(14.0f * scaleY)),
                      juce::Justification::centredLeft, 1);
 
@@ -641,7 +734,7 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRect(12.0f * scaleX, 57.0f * scaleY, sidebarW - 26.0f * scaleX, 13.0f * scaleY);
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.getNumericFontOptions(8.0f * scaleY));
-    g.drawFittedText("8CH FDN // ZERO LATENCY // VST3",
+    g.drawFittedText("7 MODES // ZERO LATENCY // VST3",
                      juce::Rectangle<int>(juce::roundToInt(15.0f * scaleX), juce::roundToInt(57.0f * scaleY),
                                           juce::roundToInt(sidebarW - 32.0f * scaleX), juce::roundToInt(13.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.80f);
@@ -672,6 +765,17 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
                      juce::Rectangle<int>(juce::roundToInt(12.0f * scaleX), juce::roundToInt(151.0f * scaleY),
                                           juce::roundToInt(sidebarW - 24.0f * scaleX), juce::roundToInt(27.0f * scaleY)),
                      juce::Justification::centredLeft, 1);
+
+    // IR name readout (CONV mode only, single line between HOLD and the GATE badge)
+    if (lastAlgoIdx == 6 && lastIrName.isNotEmpty())
+    {
+        g.setColour(pal.textInverted);
+        g.setFont(lookAndFeel.getNumericFontOptions(11.5f * scaleY));
+        g.drawFittedText("IR: " + lastIrName,
+                         juce::Rectangle<int>(juce::roundToInt(12.0f * scaleX), juce::roundToInt(180.0f * scaleY),
+                                              juce::roundToInt(sidebarW - 24.0f * scaleX), juce::roundToInt(15.0f * scaleY)),
+                         juce::Justification::centredLeft, 1, 0.80f);
+    }
 
     // 3-State Gate Indicator Badge (opaque high contrast)
     const auto badgeRect = juce::Rectangle<float>(12.0f * scaleX, 198.0f * scaleY, sidebarW - 26.0f * scaleX, 26.0f * scaleY);
@@ -789,24 +893,44 @@ void SDVerbAudioProcessorEditor::resized()
         k.slider.setBounds(cell.reduced(0, juce::roundToInt(1.0f * scaleY)));
     };
 
-    // Column 1: SPACE CORE (2-segment Mode buttons + 2x2 knobs)
+    // Column 1: SPACE CORE (7-mode selector + 2x2 knobs + mode-specific row 3)
     {
         auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
-        const int halfBtnW = topBar.getWidth() / 2;
-        denseModeButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
-        metalModeButton.setBounds(topBar.reduced(2, 0));
+        modeBox.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 2;
+        const int rowH = col.getHeight() / 3;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(sizeKnob,         row1.removeFromLeft(halfW));
         placeKnob(decayKnob,        row1);
-        auto pdlyCell = col.removeFromLeft(halfW);
+        auto row2 = col.removeFromTop(rowH);
+        auto pdlyCell = row2.removeFromLeft(halfW);
         placeKnob(predelayKnob,     pdlyCell);
         placeKnob(predelayRateKnob, pdlyCell);
-        placeKnob(dampingKnob,      col);
+        placeKnob(dampingKnob,      row2);
+
+        // Row 3: one mode's controls at a time (visibility in updateSidebarReadouts)
+        auto row3 = col;
+        auto row3Left = row3.removeFromLeft(halfW);
+        auto row3Right = row3;
+        placeKnob(modDepthKnob,     row3Left);
+        placeKnob(shimAmountKnob,   row3Left);
+        placeKnob(shimIntervalKnob, row3Right);
+        // CONV: IR selector (left cell) + LOAD / REVERSE buttons (right cell)
+        {
+            const int lblH = juce::roundToInt(14.0f * scaleY);
+            irSelectLabel.setFont(lookAndFeel.getNumericFontOptions(juce::jmax(10.0f, 11.5f * scaleY)));
+            irSelectLabel.setBounds(row3Left.removeFromTop(lblH));
+            irSelectBox.setBounds(row3Left.removeFromTop(juce::roundToInt(24.0f * scaleY)).reduced(2, 0));
+
+            auto btnTop = row3Right.removeFromTop(juce::roundToInt(24.0f * scaleY));
+            irLoadButton.setBounds(btnTop.reduced(2, 0));
+            row3Right.removeFromTop(juce::roundToInt(4.0f * scaleY));
+            auto btnBottom = row3Right.removeFromTop(juce::roundToInt(24.0f * scaleY));
+            irReverseButton.setBounds(btnBottom.reduced(2, 0));
+        }
     }
 
     // Column 2: GATE & DUCKING (2 toggle buttons + 2x2 knobs)

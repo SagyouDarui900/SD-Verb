@@ -96,10 +96,19 @@ private:
     bool isDarkTheme = false;
     bool isCyanTheme = false;
 
-    // Column 1: SPACE CORE (2-segment Mode buttons + 2x2 knobs)
-    juce::TextButton denseModeButton { "DENSE" };
-    juce::TextButton metalModeButton { "METAL" };
+    // Column 1: SPACE CORE (7-mode selector + 2x2 knobs + mode-specific row)
+    juce::ComboBox modeBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
     LabeledKnob sizeKnob, decayKnob, predelayKnob, predelayRateKnob, dampingKnob;
+    // Mode-specific row 3 (shown only in their mode)
+    LabeledKnob modDepthKnob, shimAmountKnob, shimIntervalKnob;
+    juce::Label irSelectLabel;
+    juce::ComboBox irSelectBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> irSelectAttachment;
+    juce::TextButton irLoadButton { "LOAD IR" };
+    juce::TextButton irReverseButton { "REVERSE: OFF" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> irReverseAttachment;
+    std::unique_ptr<juce::FileChooser> irFileChooser;
 
     // Column 2: GATE & DUCKING
     juce::TextButton gateActiveButton { "GATE OFF" };
@@ -128,6 +137,8 @@ private:
     float lastHoldVal = -1.0f;
     int lastHoldRateIdx = -1;
     bool lastHoldSync = false;
+    int lastAlgoIdx = -1;
+    juce::String lastIrName;
     bool isSilentIdle = false;
 
     std::atomic<bool> paramsDirty { false };

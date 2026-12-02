@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <atomic>
 #include "dsp/FdnReverb.h"
@@ -58,7 +59,7 @@ private:
 
 } // namespace sdverb
 
-class SDVerbAudioProcessor : public juce::AudioProcessor
+class SDVerbAudioProcessor : public juce::AudioProcessor, private juce::Timer
 {
 public:
     SDVerbAudioProcessor();
@@ -99,11 +100,48 @@ public:
     int getSavedThemeId() const noexcept { return savedThemeIdAtomic.load(std::memory_order_relaxed); }
     void setSavedThemeId(int themeId) noexcept { savedThemeIdAtomic.store(themeId, std::memory_order_relaxed); }
 
+    // --- Convolution (CONV mode) ---
+    // Loads a user IR file (WAV/AIFF/FLAC, truncated to kMaxUserIrSeconds).
+    // On success the IR source is stored, ir_select is set to "User File",
+    // and the convolution IR is rebuilt (via the timer). Returns false if the
+    // file could not be read; the previous IR is kept in that case.
+    bool loadUserIrFile(const juce::File& file);
+    bool hasUserIr() const noexcept { return irSourceBuffer.getNumSamples() > 0; }
+    juce::String getUserIrPath() const noexcept { return userIrPath; }
+    // Display name for the current IR ("Room 0.8s", "Hall 2.0s", or the file name)
+    juce::String getCurrentIrDisplayName() const;
+    // Rebuilds the convolution IR from the current parameters right now
+    // (off the audio thread). The timer calls this periodically as well.
+    void refreshConvolutionIr();
+    int getConvolutionLatency() const noexcept { return convolution.getLatency(); }
+    int getCurrentIrSizeSamples() const noexcept { return convolution.getCurrentIRSize(); }
+
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+
+    // Built-in generated IR lengths (seconds): Room 0.8, Plate 1.2, Hall 2.0
+    static constexpr double kBuiltInIrLengths[3] = { 0.8, 1.2, 2.0 };
+    static constexpr double kMaxUserIrSeconds = 5.0;
 
 private:
     static float getRateBeats(int rateIndex) noexcept;
     static float getPreDelayRateBeats(int rateIndex) noexcept;
+    static sdverb::FdnReverb::Algorithm algoFromIndex(int idx) noexcept;
+    // Pitch ratios for shim_interval: +12, +7, +19 semitones
+    static constexpr float kShimRatios[3] = { 2.0f, 1.498307f, 2.996614f };
+    static constexpr float kSilenceThreshold = 3.16227766e-5f; // -90 dB
+
+    // Shared per-sample post-core: gate/ducker -> width -> mix -> scope -> silence.
+    // Used by both the FDN/Schroeder loop and the convolution path.
+    inline sdverb::GateDucker::ProcessResult processPostCore(
+        float dryL, float dryR, float wetL, float wetR,
+        bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
+        float width, float mix, bool isPlaying, float& outL, float& outR);
+
+    // Timer: rebuilds the convolution IR when a relevant parameter changed
+    // (ir_select / ir_reverse / size / decay / sample rate / user IR source).
+    void timerCallback() override;
+    void rebuildConvolutionIr(bool force);
+    static juce::AudioBuffer<float> generateBuiltInIr(int index, double sampleRate);
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -127,6 +165,12 @@ private:
     std::atomic<float>* lofiEnabledParam = nullptr;
     std::atomic<float>* widthParam       = nullptr;
     std::atomic<float>* mixParam         = nullptr;
+    // v1.2.0 parameters (appended; existing parameter order is unchanged)
+    std::atomic<float>* modDepthParam    = nullptr;
+    std::atomic<float>* shimAmountParam  = nullptr;
+    std::atomic<float>* shimIntervalParam = nullptr;
+    std::atomic<float>* irSelectParam    = nullptr;
+    std::atomic<float>* irReverseParam   = nullptr;
 
     // 5.0 ms SmoothedValues for continuous parameters
     juce::SmoothedValue<float> sizeSmooth;
@@ -141,10 +185,37 @@ private:
     juce::SmoothedValue<float> duckAmountSmooth;
     juce::SmoothedValue<float> widthSmooth;
     juce::SmoothedValue<float> mixSmooth;
+    juce::SmoothedValue<float> modDepthSmooth;
+    juce::SmoothedValue<float> shimAmountSmooth;
 
     // DSP engines
     sdverb::FdnReverb reverbEngine;
     sdverb::GateDucker gateDucker;
+
+    // Convolution engine (CONV mode, zero latency)
+    juce::dsp::Convolution convolution;
+    juce::AudioBuffer<float> convInBuffer;
+    juce::AudioBuffer<float> convOutBuffer;
+    int convBufferSize = 1024;
+    sdverb::ConvWetPost convWetPost;
+
+    // Convolution IR source: the loaded user file (if any), or nothing
+    // (built-in generated IRs are used instead). The effective IR handed to
+    // the convolver is derived from this source by trimming (Size),
+    // reversing (ir_reverse) and an exponential fade (Decay).
+    juce::AudioBuffer<float> irSourceBuffer;
+    double irSourceSampleRate = 44100.0;
+    juce::String userIrPath;
+    std::atomic<int> irSourceGeneration { 0 };
+
+    // Last values the convolution IR was built from (timer no-op check)
+    int lastAppliedIrSelect = -1;
+    bool lastAppliedIrReverse = false;
+    float lastAppliedConvSize = -1.0f;
+    float lastAppliedConvDecay = -1.0f;
+    double lastAppliedConvSampleRate = -1.0;
+    int lastAppliedIrGeneration = -1;
+    bool convIrLoaded = false;
 
     // Downsampling & GUI state communication
     sdverb::ScopeFifo scopeFifo;

@@ -3,8 +3,10 @@
 #include "dsp/FactoryPresets.h"
 #include "dsp/RateTables.h"
 
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 using sdverb::kFactoryPresets;
 using sdverb::kNumFactoryPresets;
@@ -34,6 +36,15 @@ SDVerbAudioProcessor::SDVerbAudioProcessor()
     lofiEnabledParam = apvts.getRawParameterValue("lofi_enabled");
     widthParam       = apvts.getRawParameterValue("width");
     mixParam         = apvts.getRawParameterValue("mix");
+    modDepthParam    = apvts.getRawParameterValue("mod_depth");
+    shimAmountParam  = apvts.getRawParameterValue("shim_amount");
+    shimIntervalParam = apvts.getRawParameterValue("shim_interval");
+    irSelectParam    = apvts.getRawParameterValue("ir_select");
+    irReverseParam   = apvts.getRawParameterValue("ir_reverse");
+
+    // Rebuild the convolution IR when a relevant parameter changes
+    // (ir_select / ir_reverse / size / decay / sample rate / user IR source)
+    startTimerHz(15);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::createParameterLayout()
@@ -42,7 +53,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("algo", 1), "Mode",
-        juce::StringArray { "DENSE", "METAL" }, 0));
+        juce::StringArray { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV" }, 0));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("size", 1), "Size",
@@ -124,16 +135,51 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 30.0f,
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
+    // --- v1.2.0 parameters (appended at the end; existing order is unchanged) ---
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("mod_depth", 1), "Mod Depth",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("shim_amount", 1), "Shimmer Amount",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("shim_interval", 1), "Shimmer Interval",
+        juce::StringArray { "+12", "+7", "+19" }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("ir_select", 1), "Impulse Response",
+        juce::StringArray { "Room", "Plate", "Hall", "User File" }, 2));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("ir_reverse", 1), "IR Reverse", false));
+
     return { params.begin(), params.end() };
 }
 
-void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/)
+void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     const double safeSr = (sampleRate > 0.0) ? sampleRate : 44100.0;
 
     reverbEngine.prepare(safeSr);
     gateDucker.prepare(safeSr);
     scopeFifo.reset();
+
+    // Convolution (CONV mode, zero latency). The IR buffers hold at least one
+    // host block (min 1024 samples); processBlock chunks larger blocks.
+    convBufferSize = std::max(1024, samplesPerBlock);
+    convInBuffer.setSize(2, convBufferSize, false, true, false);
+    convOutBuffer.setSize(2, convBufferSize, false, true, false);
+    convWetPost.prepare(safeSr);
+    // Load the IR BEFORE prepare(): a load after prepare() is applied on a
+    // background thread, so the convolver would start silent until it lands.
+    // (JUCE's own convolution test uses the same load-then-prepare order.)
+    rebuildConvolutionIr(true);
+    convolution.prepare(juce::dsp::ProcessSpec { safeSr, static_cast<juce::uint32>(convBufferSize), 2 });
+    convolution.reset();
 
     // 5.0 ms smoothing for all continuous parameters
     constexpr double smoothTimeSec = 0.005;
@@ -149,6 +195,8 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
     duckAmountSmooth.reset(safeSr, smoothTimeSec);
     widthSmooth.reset(safeSr, smoothTimeSec);
     mixSmooth.reset(safeSr, smoothTimeSec);
+    modDepthSmooth.reset(safeSr, smoothTimeSec);
+    shimAmountSmooth.reset(safeSr, smoothTimeSec);
 
     sizeSmooth.setCurrentAndTargetValue(sizeParam->load());
     decaySmooth.setCurrentAndTargetValue(decayParam->load());
@@ -162,6 +210,8 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBloc
     duckAmountSmooth.setCurrentAndTargetValue(duckAmountParam->load());
     widthSmooth.setCurrentAndTargetValue(widthParam->load());
     mixSmooth.setCurrentAndTargetValue(mixParam->load());
+    modDepthSmooth.setCurrentAndTargetValue(modDepthParam->load());
+    shimAmountSmooth.setCurrentAndTargetValue(shimAmountParam->load());
 
     // 8 ms downsampling window for 160-point visualizer
     scopeSamplesPerPoint = std::max(1, static_cast<int>(std::round(0.008 * safeSr)));
@@ -179,6 +229,8 @@ void SDVerbAudioProcessor::releaseResources()
 {
     reverbEngine.reset();
     gateDucker.reset();
+    convolution.reset();
+    convWetPost.reset();
 }
 
 bool SDVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -205,6 +257,74 @@ float SDVerbAudioProcessor::getPreDelayRateBeats(int rateIndex) noexcept
     return sdverb::getPreDelayRateBeats(rateIndex);
 }
 
+sdverb::FdnReverb::Algorithm SDVerbAudioProcessor::algoFromIndex(int idx) noexcept
+{
+    switch (idx)
+    {
+        case 1: return sdverb::FdnReverb::Algorithm::Metal;
+        case 2: return sdverb::FdnReverb::Algorithm::Plate;
+        case 3: return sdverb::FdnReverb::Algorithm::Mod;
+        case 4: return sdverb::FdnReverb::Algorithm::Shimmer;
+        case 5: return sdverb::FdnReverb::Algorithm::Spring;
+        case 6: return sdverb::FdnReverb::Algorithm::Conv;
+        default: return sdverb::FdnReverb::Algorithm::Dense;
+    }
+}
+
+sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
+    float dryL, float dryR, float wetL, float wetR,
+    bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
+    float width, float mix, bool isPlaying, float& outL, float& outR)
+{
+    // 2. Envelope Follower + Gate & Hold + Ducking
+    auto gdResult = gateDucker.processSample(dryL, dryR, gateEnabled, gateThresh, holdSamples, gateRelMs, duckAmt);
+
+    const float vcaGain = gdResult.gateGain * gdResult.duckGain;
+    wetL *= vcaGain;
+    wetR *= vcaGain;
+
+    // 3. Stereo Width (M/S)
+    const float mid  = 0.5f * (wetL + wetR);
+    const float side = 0.5f * (wetL - wetR);
+    const float w    = width * 0.01f;
+    const float widL = mid + w * side;
+    const float widR = mid - w * side;
+
+    // 4. Dry / Wet Mix
+    const float m = mix * 0.01f;
+    outL = (1.0f - m) * dryL + m * widL;
+    outR = (1.0f - m) * dryR + m * widR;
+
+    // 5. Downsampling for 160-point GUI Envelope Scope (every 8 ms)
+    const float dryAbs = std::max(std::abs(dryL), std::abs(dryR));
+    const float wetAbs = std::max(std::abs(widL), std::abs(widR));
+    scopeMaxDry  = std::max(scopeMaxDry, dryAbs);
+    scopeMaxWet  = std::max(scopeMaxWet, wetAbs);
+    scopeMinDuck = std::min(scopeMinDuck, gdResult.duckGain);
+
+    if (++scopeSampleCounter >= scopeSamplesPerPoint)
+    {
+        scopeFifo.push({ scopeMaxDry, scopeMaxWet, scopeMinDuck });
+        scopeSampleCounter = 0;
+        scopeMaxDry = 0.0f;
+        scopeMaxWet = 0.0f;
+        scopeMinDuck = 1.0f;
+    }
+
+    // 6. Idle silence detection (stopped & < -90 dB for 1 second)
+    if (!isPlaying && dryAbs < kSilenceThreshold && wetAbs < kSilenceThreshold)
+    {
+        if (silentSampleCounter < silentThresholdSamples)
+            ++silentSampleCounter;
+    }
+    else
+    {
+        silentSampleCounter = 0;
+    }
+
+    return gdResult;
+}
+
 void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -218,8 +338,12 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     // Algorithm selection (auto-flushes buffers on change)
     const int algoIdx = static_cast<int>(algoParam->load());
-    reverbEngine.setAlgorithm(algoIdx == 1 ? sdverb::FdnReverb::Algorithm::Metal
-                                           : sdverb::FdnReverb::Algorithm::Dense);
+    reverbEngine.setAlgorithm(algoFromIndex(algoIdx));
+    const bool isConv = (algoIdx == static_cast<int>(sdverb::FdnReverb::Algorithm::Conv));
+
+    // Shimmer interval ratio (+12 / +7 / +19 semitones)
+    const int shimIntervalIdx = juce::jlimit(0, 2, static_cast<int>(shimIntervalParam->load()));
+    const float shimRatio = kShimRatios[shimIntervalIdx];
 
     // Update smoothed parameter targets
     sizeSmooth.setTargetValue(sizeParam->load());
@@ -234,6 +358,8 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     duckAmountSmooth.setTargetValue(duckAmountParam->load());
     widthSmooth.setTargetValue(widthParam->load());
     mixSmooth.setTargetValue(mixParam->load());
+    modDepthSmooth.setTargetValue(modDepthParam->load());
+    shimAmountSmooth.setTargetValue(shimAmountParam->load());
 
     const bool pdlySync    = pdlySyncParam->load() >= 0.5f;
     const int  pdlyRateIdx = static_cast<int>(pdlyRateParam->load());
@@ -262,7 +388,6 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     float* outR = buffer.getWritePointer(1);
 
     const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
-    constexpr float kSilenceThreshold = 3.16227766e-5f; // -90 dB
 
     const int syncHoldSamples = gateSync
         ? static_cast<int>(std::round((60.0 / bpm) * static_cast<double>(getRateBeats(gateRateIdx)) * sr))
@@ -271,6 +396,88 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         ? std::clamp(static_cast<float>((60.0 / bpm) * static_cast<double>(getPreDelayRateBeats(pdlyRateIdx)) * 1000.0),
                      0.0f, sdverb::FdnReverb::kMaxPreDelayMs)
         : 0.0f;
+
+    if (isConv)
+    {
+        // CONV: Pre-Delay + Input Filters (per sample) -> Convolution (per chunk)
+        //       -> Damping / Lo-Fi wet post -> shared post-core (gate / width / mix).
+        // The buffers are in-place: each sample is read before it is written,
+        // and phase A of a chunk only reads samples phase C of earlier chunks
+        // has not touched yet, so the chunked processing is safe.
+        sdverb::GateDucker::ProcessResult lastGdResult {};
+
+        for (int chunkStart = 0; chunkStart < numSamples; chunkStart += convBufferSize)
+        {
+            const int chunkSamples = std::min(convBufferSize, numSamples - chunkStart);
+
+            // Phase A: build the convolution input (pre-delay + input filters)
+            for (int i = 0; i < chunkSamples; ++i)
+            {
+                const int idx = chunkStart + i;
+                const float dryL = std::isfinite(inL[idx]) ? inL[idx] : 0.0f;
+                const float dryR = std::isfinite(inR[idx]) ? inR[idx] : 0.0f;
+
+                const float curPredelay = pdlySync ? syncPreDelayMs : predelaySmooth.getNextValue();
+                const float curHpf = inHpfSmooth.getNextValue();
+                const float curLpf = inLpfSmooth.getNextValue();
+                // Size / Decay shape the IR (rebuilt off the audio thread),
+                // so their smoothers are only advanced here to track targets
+                sizeSmooth.getNextValue();
+                decaySmooth.getNextValue();
+                modDepthSmooth.getNextValue();
+                shimAmountSmooth.getNextValue();
+
+                reverbEngine.updateFilters(curHpf, curLpf);
+                float filtL = 0.0f, filtR = 0.0f;
+                reverbEngine.processInputStage(dryL, dryR, curPredelay, filtL, filtR);
+                convInBuffer.setSample(0, i, filtL);
+                convInBuffer.setSample(1, i, filtR);
+            }
+
+            // Phase B: convolution (stereo, zero latency)
+            juce::dsp::AudioBlock<float> inBlock(convInBuffer);
+            juce::dsp::AudioBlock<float> outBlock(convOutBuffer);
+            juce::dsp::AudioBlock<const float> inSub(inBlock.getSubBlock(0, static_cast<size_t>(chunkSamples)));
+            juce::dsp::AudioBlock<float> outSub(outBlock.getSubBlock(0, static_cast<size_t>(chunkSamples)));
+            juce::dsp::ProcessContextNonReplacing<float> ctx(inSub, outSub);
+            convolution.process(ctx);
+
+            // Phase C: damping / Lo-Fi wet post, then the shared post-core
+            for (int i = 0; i < chunkSamples; ++i)
+            {
+                const int idx = chunkStart + i;
+                const float dryL = std::isfinite(inL[idx]) ? inL[idx] : 0.0f;
+                const float dryR = std::isfinite(inR[idx]) ? inR[idx] : 0.0f;
+
+                const float curDamping    = dampingSmooth.getNextValue();
+                const float curGateThresh = gateThreshSmooth.getNextValue();
+                const float curGateHoldMs = gateHoldSmooth.getNextValue();
+                const float curGateRelMs  = gateRelSmooth.getNextValue();
+                const float curDuckAmt    = duckAmountSmooth.getNextValue();
+                const float curWidth      = widthSmooth.getNextValue();
+                const float curMix        = mixSmooth.getNextValue();
+
+                const int holdSamples = gateSync
+                    ? syncHoldSamples
+                    : static_cast<int>(std::round(static_cast<double>(curGateHoldMs) * 0.001 * sr));
+
+                float wetL = convOutBuffer.getSample(0, i);
+                float wetR = convOutBuffer.getSample(1, i);
+                const float dampAlpha = reverbEngine.getDampingAlpha(curDamping);
+                convWetPost.processSample(wetL, wetR, dampAlpha, lofiEnabled, wetL, wetR);
+
+                lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
+                                               gateEnabled, curGateThresh, holdSamples,
+                                               curGateRelMs, curDuckAmt, curWidth, curMix,
+                                               isPlaying, outL[idx], outR[idx]);
+            }
+        }
+
+        gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
+        duckGainAtomic.store(lastGdResult.duckGain, std::memory_order_relaxed);
+        audioSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_relaxed);
+        return;
+    }
 
     sdverb::GateDucker::ProcessResult lastGdResult {};
 
@@ -293,6 +500,8 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const float curDuckAmt    = duckAmountSmooth.getNextValue();
         const float curWidth      = widthSmooth.getNextValue();
         const float curMix        = mixSmooth.getNextValue();
+        const float curModDepth   = modDepthSmooth.getNextValue();
+        const float curShimAmount = shimAmountSmooth.getNextValue();
 
         // Update input filter coefficients if changed
         reverbEngine.updateFilters(curHpf, curLpf);
@@ -302,56 +511,17 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             ? syncHoldSamples
             : static_cast<int>(std::round(static_cast<double>(curGateHoldMs) * 0.001 * sr));
 
-        // 1. Reverb Core
+        // 1. Reverb Core (MOD / SHIMMER values are ignored by the other modes)
         float wetL = 0.0f;
         float wetR = 0.0f;
-        reverbEngine.processSample(dryL, dryR, curPredelay, curSize, curDecay, curDamping, lofiEnabled, wetL, wetR);
+        reverbEngine.processSample(dryL, dryR, curPredelay, curSize, curDecay, curDamping,
+                                   lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio);
 
-        // 2. Envelope Follower + Gate & Hold + Ducking
-        lastGdResult = gateDucker.processSample(dryL, dryR, gateEnabled, curGateThresh, holdSamples, curGateRelMs, curDuckAmt);
-
-        const float vcaGain = lastGdResult.gateGain * lastGdResult.duckGain;
-        wetL *= vcaGain;
-        wetR *= vcaGain;
-
-        // 3. Stereo Width (M/S)
-        const float mid  = 0.5f * (wetL + wetR);
-        const float side = 0.5f * (wetL - wetR);
-        const float w    = curWidth * 0.01f;
-        const float widL = mid + w * side;
-        const float widR = mid - w * side;
-
-        // 4. Dry / Wet Mix
-        const float m = curMix * 0.01f;
-        outL[i] = (1.0f - m) * dryL + m * widL;
-        outR[i] = (1.0f - m) * dryR + m * widR;
-
-        // 5. Downsampling for 160-point GUI Envelope Scope (every 8 ms)
-        const float dryAbs = std::max(std::abs(dryL), std::abs(dryR));
-        const float wetAbs = std::max(std::abs(widL), std::abs(widR));
-        scopeMaxDry  = std::max(scopeMaxDry, dryAbs);
-        scopeMaxWet  = std::max(scopeMaxWet, wetAbs);
-        scopeMinDuck = std::min(scopeMinDuck, lastGdResult.duckGain);
-
-        if (++scopeSampleCounter >= scopeSamplesPerPoint)
-        {
-            scopeFifo.push({ scopeMaxDry, scopeMaxWet, scopeMinDuck });
-            scopeSampleCounter = 0;
-            scopeMaxDry = 0.0f;
-            scopeMaxWet = 0.0f;
-            scopeMinDuck = 1.0f;
-        }
-
-        // 6. Idle silence detection (stopped & < -90 dB for 1 second)
-        if (!isPlaying && dryAbs < kSilenceThreshold && wetAbs < kSilenceThreshold)
-        {
-            if (silentSampleCounter < silentThresholdSamples)
-                ++silentSampleCounter;
-        }
-        else
-        {
-            silentSampleCounter = 0;
-        }
+        // 2-6. Gate & Ducking -> Width -> Mix -> Scope -> Silence detection
+        lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
+                                       gateEnabled, curGateThresh, holdSamples,
+                                       curGateRelMs, curDuckAmt, curWidth, curMix,
+                                       isPlaying, outL[i], outR[i]);
     }
 
     gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
@@ -372,6 +542,17 @@ double SDVerbAudioProcessor::getTailLengthSeconds() const
         pre = std::clamp(static_cast<float>((60.0 / safeBpm) * static_cast<double>(beats) * 1000.0),
                          0.0f, sdverb::FdnReverb::kMaxPreDelayMs) * 0.001f;
     }
+
+    // CONV: the tail is the loaded IR length (after Size trimming / Decay fade)
+    if (algoParam != nullptr && static_cast<int>(algoParam->load()) == static_cast<int>(sdverb::FdnReverb::Algorithm::Conv))
+    {
+        const int irSamples = getCurrentIrSizeSamples();
+        const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+        if (irSamples > 0 && sr > 0.0)
+            return static_cast<double>(irSamples) / sr + static_cast<double>(pre) + 0.1;
+        // No IR loaded yet: fall back to the Decay-based estimate below
+    }
+
     return static_cast<double>(decay + pre + 0.1f);
 }
 
@@ -416,6 +597,11 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("lofi_enabled", p.lofiEnabled ? 1.0f : 0.0f);
     setParamValue("width",        p.width);
     setParamValue("mix",          p.mix);
+    setParamValue("mod_depth",    p.modDepth);
+    setParamValue("shim_amount",  p.shimAmount);
+    setParamValue("shim_interval", static_cast<float>(p.shimInterval));
+    setParamValue("ir_select",    static_cast<float>(p.irSelect));
+    setParamValue("ir_reverse",   p.irReverse ? 1.0f : 0.0f);
 }
 
 const juce::String SDVerbAudioProcessor::getProgramName(int index)
@@ -438,6 +624,7 @@ void SDVerbAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     {
         xml->setAttribute("uiTheme", savedThemeIdAtomic.load(std::memory_order_relaxed));
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
+        xml->setAttribute("userIrPath", userIrPath);
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -454,6 +641,210 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+
+        // Restore the user IR file path (stored outside the APVTS). If the
+        // file still exists it is reloaded; otherwise fall back to the
+        // built-in Hall IR and keep working (never fail to load).
+        const juce::String savedIrPath = xmlState->getStringAttribute("userIrPath", {});
+        if (savedIrPath.isNotEmpty())
+        {
+            const juce::File irFile(savedIrPath);
+            if (irFile.existsAsFile())
+            {
+                loadUserIrFile(irFile);
+            }
+            else
+            {
+                userIrPath.clear();
+                if (auto* param = apvts.getParameter("ir_select"))
+                    param->setValueNotifyingHost(param->convertTo0to1(2.0f)); // Hall
+            }
+        }
+        convIrLoaded = false; // force a rebuild on the next timer tick
+    }
+}
+
+void SDVerbAudioProcessor::timerCallback()
+{
+    rebuildConvolutionIr(false);
+}
+
+void SDVerbAudioProcessor::refreshConvolutionIr()
+{
+    rebuildConvolutionIr(true);
+}
+
+void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
+{
+    const int irSelect = juce::jlimit(0, 3, static_cast<int>(irSelectParam->load()));
+    const bool irReverse = irReverseParam->load() >= 0.5f;
+    const float sizePct = sizeParam->load();
+    const float decaySec = decayParam->load();
+    const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+    const int generation = irSourceGeneration.load(std::memory_order_relaxed);
+
+    // No-op if nothing relevant changed since the last build
+    if (!force
+        && irSelect == lastAppliedIrSelect
+        && irReverse == lastAppliedIrReverse
+        && std::abs(sizePct - lastAppliedConvSize) < 1.0e-4f
+        && std::abs(decaySec - lastAppliedConvDecay) < 1.0e-4f
+        && std::abs(sr - lastAppliedConvSampleRate) < 0.5
+        && generation == lastAppliedIrGeneration
+        && convIrLoaded)
+        return;
+
+    // 1. Source IR: the user file (if selected and loaded), else a built-in
+    //    generated IR. "User File" with no file loaded falls back to Hall.
+    juce::AudioBuffer<float> source;
+    double sourceSr = sr;
+    if (irSelect == 3 && hasUserIr())
+    {
+        source.makeCopyOf(irSourceBuffer);
+        sourceSr = irSourceSampleRate;
+    }
+    else
+    {
+        source = generateBuiltInIr(irSelect == 3 ? 2 : irSelect, sr);
+        sourceSr = sr;
+    }
+
+    // 2. Size trims the IR length (use the first 10-100% of the IR)
+    const float sizeFrac = juce::jlimit(0.10f, 1.0f, sizePct * 0.01f);
+    const int trimmedSamples = std::max(1, static_cast<int>(std::round(source.getNumSamples() * sizeFrac)));
+    juce::AudioBuffer<float> effective;
+    effective.setSize(source.getNumChannels(), trimmedSamples, false, true, false);
+    for (int ch = 0; ch < source.getNumChannels(); ++ch)
+        effective.copyFrom(ch, 0, source, ch, 0, trimmedSamples);
+
+    // 3. Decay applies an exponential fade (RT60 = decaySec) to the IR.
+    //    The built-in IRs already decay with their own RT60; the fade
+    //    multiplies the envelopes, so the shorter of the two dominates.
+    //    The fade is applied BEFORE the reverse below: a reversed IR swells
+    //    from quiet to loud, and fading it afterwards would attenuate its
+    //    loud end to silence.
+    const float safeDecay = std::max(0.05f, decaySec);
+    for (int i = 0; i < trimmedSamples; ++i)
+    {
+        const float t = static_cast<float>(i) / static_cast<float>(sourceSr);
+        const float gain = std::pow(10.0f, -3.0f * t / safeDecay);
+        for (int ch = 0; ch < effective.getNumChannels(); ++ch)
+            effective.setSample(ch, i, effective.getSample(ch, i) * gain);
+    }
+
+    // 4. Reverse the IR before loading (if requested)
+    if (irReverse)
+    {
+        for (int ch = 0; ch < effective.getNumChannels(); ++ch)
+        {
+            float* data = effective.getWritePointer(ch);
+            std::reverse(data, data + trimmedSamples);
+        }
+    }
+
+    // 5. Load into the convolver (stereo, zero latency, no extra trim/normalise:
+    //    the IR is already trimmed and levelled above). The load is posted to
+    //    the convolution message queue, so it is safe to call off the audio thread.
+    convolution.loadImpulseResponse(std::move(effective), sourceSr,
+                                    juce::dsp::Convolution::Stereo::yes,
+                                    juce::dsp::Convolution::Trim::no,
+                                    juce::dsp::Convolution::Normalise::no);
+
+    lastAppliedIrSelect = irSelect;
+    lastAppliedIrReverse = irReverse;
+    lastAppliedConvSize = sizePct;
+    lastAppliedConvDecay = decaySec;
+    lastAppliedConvSampleRate = sr;
+    lastAppliedIrGeneration = generation;
+    convIrLoaded = true;
+}
+
+juce::AudioBuffer<float> SDVerbAudioProcessor::generateBuiltInIr(int index, double sampleRate)
+{
+    // Per-IR character: a one-pole low-pass on white noise gives each IR a
+    // different brightness (Plate brightest, Hall darkest), and the exponential
+    // envelope sets its RT60 to its length.
+    static constexpr float kLpAlpha[3] = { 0.25f, 0.12f, 0.45f };
+    const int safeIndex = juce::jlimit(0, 2, index);
+    const double lenSec = kBuiltInIrLengths[static_cast<size_t>(safeIndex)];
+    const int numSamples = std::max(1, static_cast<int>(std::round(lenSec * sampleRate)));
+
+    juce::AudioBuffer<float> ir(2, numSamples);
+    std::mt19937 rng(1234u + static_cast<unsigned>(safeIndex) * 7919u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    const float alpha = kLpAlpha[static_cast<size_t>(safeIndex)];
+    float lpL = 0.0f, lpR = 0.0f;
+    float peak = 0.0f;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float t = static_cast<float>(i) / static_cast<float>(sampleRate);
+        const float env = std::pow(10.0f, -3.0f * static_cast<float>(t / lenSec));
+        lpL = (1.0f - alpha) * dist(rng) + alpha * lpL;
+        lpR = (1.0f - alpha) * dist(rng) + alpha * lpR;
+        const float sL = lpL * env;
+        const float sR = lpR * env;
+        ir.setSample(0, i, sL);
+        ir.setSample(1, i, sR);
+        peak = std::max(peak, std::max(std::abs(sL), std::abs(sR)));
+    }
+    if (peak > 1.0e-6f)
+        ir.applyGain(0.8f / peak);
+    return ir;
+}
+
+bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file)
+{
+    if (!file.existsAsFile())
+        return false;
+
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return false;
+
+    const int maxSamples = static_cast<int>(std::llround(kMaxUserIrSeconds * reader->sampleRate));
+    const int numSamples = static_cast<int>(std::min<int64_t>(reader->lengthInSamples, maxSamples));
+
+    juce::AudioBuffer<float> temp(static_cast<int>(reader->numChannels), numSamples);
+    if (!reader->read(&temp, 0, numSamples, 0, true, true))
+        return false;
+
+    // Convert to stereo (mono files are duplicated to both channels)
+    juce::AudioBuffer<float> ir(2, numSamples);
+    ir.copyFrom(0, 0, temp, 0, 0, numSamples);
+    ir.copyFrom(1, 0, temp, reader->numChannels >= 2 ? 1 : 0, 0, numSamples);
+
+    irSourceBuffer = std::move(ir);
+    irSourceSampleRate = reader->sampleRate;
+    userIrPath = file.getFullPathName();
+    irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
+
+    // Select "User File" so the editor and the timer pick the new IR up
+    if (auto* param = apvts.getParameter("ir_select"))
+        param->setValueNotifyingHost(param->convertTo0to1(3.0f));
+
+    return true;
+}
+
+juce::String SDVerbAudioProcessor::getCurrentIrDisplayName() const
+{
+    const int irSelect = (irSelectParam != nullptr)
+        ? juce::jlimit(0, 3, static_cast<int>(irSelectParam->load())) : 2;
+
+    if (irSelect == 3)
+    {
+        if (hasUserIr())
+            return juce::File(userIrPath).getFileName();
+        return "Hall 2.0s (fallback)";
+    }
+
+    switch (irSelect)
+    {
+        case 0: return "Room 0.8s";
+        case 1: return "Plate 1.2s";
+        default: return "Hall 2.0s";
     }
 }
 

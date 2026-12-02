@@ -1,4 +1,5 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -49,13 +50,13 @@ void testPresets()
 {
     SDVerbAudioProcessor proc;
     CHECK(proc.getNumPrograms() == sdverb::kNumFactoryPresets);
-    CHECK(sdverb::kNumFactoryPresets == 10);
+    CHECK(sdverb::kNumFactoryPresets == 15);
 
     // Each preset value must lie inside its parameter range
     for (int i = 0; i < sdverb::kNumFactoryPresets; ++i)
     {
         const auto& p = sdverb::kFactoryPresets[i];
-        CHECK(p.algo >= 0 && p.algo <= 1);
+        CHECK(p.algo >= 0 && p.algo <= 6);
         CHECK(p.size >= 10.0f && p.size <= 100.0f);
         CHECK(p.decay >= 0.05f && p.decay <= 5.0f);
         CHECK(p.predelay >= 0.0f && p.predelay <= 100.0f);
@@ -70,6 +71,19 @@ void testPresets()
         CHECK(p.duckAmount >= 0.0f && p.duckAmount <= 100.0f);
         CHECK(p.width >= 0.0f && p.width <= 200.0f);
         CHECK(p.mix >= 0.0f && p.mix <= 100.0f);
+        CHECK(p.modDepth >= 0.0f && p.modDepth <= 100.0f);
+        CHECK(p.shimAmount >= 0.0f && p.shimAmount <= 100.0f);
+        CHECK(p.shimInterval >= 0 && p.shimInterval <= 2);
+        CHECK(p.irSelect >= 0 && p.irSelect <= 3);
+    }
+
+    // One factory preset per mode (DENSE 0, METAL 1, PLATE 2, MOD 3, SHIMMER 4, SPRING 5, CONV 6)
+    {
+        bool seen[7] = {};
+        for (int i = 0; i < sdverb::kNumFactoryPresets; ++i)
+            seen[sdverb::kFactoryPresets[i].algo] = true;
+        for (int a = 0; a < 7; ++a)
+            CHECK(seen[a]);
     }
 
     // Applying each preset must set every parameter to the table value
@@ -99,9 +113,14 @@ void testPresets()
         checkNear(getPlain(proc, "lofi_enabled"), p.lofiEnabled ? 1.0f : 0.0f, 0.5f, "lofi_enabled");
         checkNear(getPlain(proc, "width"), p.width, 0.02f, "width");
         checkNear(getPlain(proc, "mix"), p.mix, 0.02f, "mix");
+        checkNear(getPlain(proc, "mod_depth"), p.modDepth, 0.02f, "mod_depth");
+        checkNear(getPlain(proc, "shim_amount"), p.shimAmount, 0.02f, "shim_amount");
+        checkNear(getPlain(proc, "shim_interval"), static_cast<float>(p.shimInterval), 0.5f, "shim_interval");
+        checkNear(getPlain(proc, "ir_select"), static_cast<float>(p.irSelect), 0.5f, "ir_select");
+        checkNear(getPlain(proc, "ir_reverse"), p.irReverse ? 1.0f : 0.0f, 0.5f, "ir_reverse");
     }
 
-    std::cout << "  [OK] 10 factory presets: values in range and applied correctly\n";
+    std::cout << "  [OK] 15 factory presets: values in range and applied correctly\n";
 }
 
 // Sum of |L - R| over a 2 s L-only impulse response at the given Width.
@@ -224,6 +243,333 @@ void testTailLength()
 
     std::cout << "  [OK] tail length includes synced pre-delay\n";
 }
+
+struct ConvResult
+{
+    bool allFinite = true;
+    float maxAbs = 0.0f;
+    double totalEnergy = 0.0; // energy over the full 2 s
+    double tailEnergy = 0.0;  // energy in the 1-2 s window
+    int lastAbove80dB = -1;   // last sample index with |x| > 1e-4
+};
+
+// Run a 2 s L-only impulse through CONV mode and collect output statistics
+ConvResult runConvImpulse(int irSelect, float sizePct, float decaySec, bool irReverse)
+{
+    SDVerbAudioProcessor proc;
+    setParam(proc, "algo", 6.0f);
+    setParam(proc, "ir_select", static_cast<float>(irSelect));
+    setParam(proc, "ir_reverse", irReverse ? 1.0f : 0.0f);
+    setParam(proc, "size", sizePct);
+    setParam(proc, "decay", decaySec);
+    setParam(proc, "mix", 100.0f);
+    setParam(proc, "gate_enabled", 0.0f);
+    setParam(proc, "duck_amount", 0.0f);
+    setParam(proc, "predelay", 0.0f);
+    setParam(proc, "pdly_sync", 0.0f);
+    setParam(proc, "damping", 0.0f);
+    setParam(proc, "lofi_enabled", 0.0f);
+    setParam(proc, "width", 100.0f);
+    proc.prepareToPlay(kSampleRate, 512);
+    // No refreshConvolutionIr() here: prepareToPlay already loads the IR
+    // synchronously (load-before-prepare), and a second load would queue an
+    // asynchronous rebuild on the convolution background thread.
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    ConvResult r;
+    const int total = static_cast<int>(2.0 * kSampleRate);
+    for (int s = 0; s < total; s += 512)
+    {
+        buf.clear();
+        if (s == 0)
+            buf.setSample(0, 0, 1.0f); // L-only impulse
+        proc.processBlock(buf, midi);
+        for (int n = 0; n < buf.getNumSamples(); ++n)
+        {
+            const int idx = s + n;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float v = buf.getSample(ch, n);
+                if (!std::isfinite(v))
+                    r.allFinite = false;
+                r.maxAbs = std::max(r.maxAbs, std::abs(v));
+                r.totalEnergy += static_cast<double>(v) * v;
+                if (idx >= static_cast<int>(kSampleRate))
+                    r.tailEnergy += static_cast<double>(v) * v;
+                if (std::abs(v) > 1.0e-4f)
+                    r.lastAbove80dB = idx;
+            }
+        }
+    }
+    return r;
+}
+
+void testConvolution()
+{
+    // Zero latency in every mode (the convolution is built with Latency{0})
+    {
+        SDVerbAudioProcessor proc;
+        proc.prepareToPlay(kSampleRate, 512);
+        CHECK(proc.getConvolutionLatency() == 0);
+        CHECK(proc.getLatencySamples() == 0);
+    }
+
+    // Built-in Hall IR: finite, non-zero tail, IR loaded
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", 6.0f);
+        setParam(proc, "ir_select", 2.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        CHECK(proc.getCurrentIrSizeSamples() > 0);
+        CHECK(proc.getCurrentIrDisplayName() == "Hall 2.0s");
+
+        const ConvResult r = runConvImpulse(2, 100.0f, 2.0f, false);
+        std::cout << "  CONV Hall: maxAbs=" << r.maxAbs << " tailEnergy=" << r.tailEnergy
+                  << " lastAbove80dB=" << r.lastAbove80dB << "\n";
+        CHECK(r.allFinite);
+        CHECK(r.maxAbs > 0.01f && r.maxAbs < 5.0f);
+        CHECK(r.tailEnergy > 1.0e-6);
+    }
+
+    // Each built-in IR produces a different (finite, non-zero) output
+    {
+        const ConvResult room = runConvImpulse(0, 100.0f, 0.8f, false);
+        const ConvResult plate = runConvImpulse(1, 100.0f, 1.2f, false);
+        CHECK(room.allFinite && plate.allFinite);
+        CHECK(room.totalEnergy > 1.0e-6 && plate.totalEnergy > 1.0e-6);
+        CHECK(std::abs(room.totalEnergy - plate.totalEnergy) > 0.01 * room.totalEnergy);
+    }
+
+    // Size trims the IR: a 20% Hall IR ends much earlier than a 100% one
+    {
+        const ConvResult full = runConvImpulse(2, 100.0f, 2.0f, false);
+        const ConvResult trimmed = runConvImpulse(2, 20.0f, 2.0f, false);
+        std::cout << "  CONV Size: 100% last=" << full.lastAbove80dB
+                  << " 20% last=" << trimmed.lastAbove80dB << "\n";
+        CHECK(trimmed.allFinite);
+        CHECK(trimmed.lastAbove80dB > 0);
+        CHECK(trimmed.lastAbove80dB < full.lastAbove80dB / 2);
+    }
+
+    // Decay shortens the tail (same IR, faster fade)
+    {
+        const ConvResult slow = runConvImpulse(2, 100.0f, 2.0f, false);
+        const ConvResult fast = runConvImpulse(2, 100.0f, 0.3f, false);
+        std::cout << "  CONV Decay: 2.0s tailEnergy=" << slow.tailEnergy
+                  << " 0.3s tailEnergy=" << fast.tailEnergy << "\n";
+        CHECK(fast.allFinite);
+        CHECK(fast.tailEnergy < slow.tailEnergy * 0.5);
+    }
+
+    // IR reverse: finite output, different from the forward IR
+    {
+        const ConvResult fwd = runConvImpulse(2, 100.0f, 2.0f, false);
+        const ConvResult rev = runConvImpulse(2, 100.0f, 2.0f, true);
+        CHECK(rev.allFinite);
+        CHECK(rev.maxAbs > 0.01f);
+        CHECK(std::abs(rev.tailEnergy - fwd.tailEnergy) > 0.01 * fwd.tailEnergy);
+    }
+
+    // CONV tail length follows the loaded IR
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", 6.0f);
+        setParam(proc, "ir_select", 2.0f);
+        setParam(proc, "size", 100.0f);
+        setParam(proc, "decay", 2.0f);
+        setParam(proc, "predelay", 0.0f);
+        setParam(proc, "pdly_sync", 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        // Hall 2.0 s IR + 0.1 s margin
+        checkNear(static_cast<float>(proc.getTailLengthSeconds()), 2.1f, 0.05f, "conv tail length");
+    }
+
+    // Non-finite input guard in CONV mode
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", 6.0f);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        for (int n = 0; n < 512; ++n)
+        {
+            buf.setSample(0, n, std::nan(""));
+            buf.setSample(1, n, std::nan(""));
+        }
+        proc.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 512; ++n)
+                CHECK(std::isfinite(buf.getSample(ch, n)));
+    }
+
+    // Changing a parameter after prepareToPlay and calling refreshConvolutionIr()
+    // swaps the IR on the convolution background thread (the timer path)
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", 6.0f);
+        setParam(proc, "ir_select", 2.0f); // Hall 2.0s
+        setParam(proc, "size", 100.0f);
+        setParam(proc, "decay", 2.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        const int hallSize = proc.getCurrentIrSizeSamples();
+        CHECK(hallSize > 0);
+
+        setParam(proc, "ir_select", 0.0f); // Room 0.8s
+        proc.refreshConvolutionIr();
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        const auto start = juce::Time::getMillisecondCounter();
+        int roomSize = hallSize;
+        while (juce::Time::getMillisecondCounter() - start < 5000)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            roomSize = proc.getCurrentIrSizeSamples();
+            if (roomSize != hallSize)
+                break;
+            juce::Thread::sleep(5);
+        }
+        std::cout << "  CONV async reload: Hall IR size=" << hallSize << " Room IR size=" << roomSize << "\n";
+        CHECK(roomSize != hallSize);
+        CHECK(roomSize > 0);
+        CHECK(roomSize < hallSize / 2); // Room 0.8s vs Hall 2.0s
+    }
+
+    std::cout << "  [OK] convolution: zero latency, built-in IRs, Size trim, Decay fade, reverse, tail length\n";
+}
+
+void testEditor()
+{
+    // Headless instantiation: exercises the constructor (attachments,
+    // listeners, layout) and destructor for every mode without showing UI
+    SDVerbAudioProcessor proc;
+    proc.prepareToPlay(kSampleRate, 512);
+    std::unique_ptr<juce::AudioProcessorEditor> editor(proc.createEditor());
+    CHECK(editor != nullptr);
+
+    for (int algo = 0; algo < 7; ++algo)
+    {
+        setParam(proc, "algo", static_cast<float>(algo));
+        setParam(proc, "ir_select", 2.0f);
+        setParam(proc, "ir_reverse", 1.0f);
+        setParam(proc, "mod_depth", 50.0f);
+        setParam(proc, "shim_amount", 50.0f);
+        setParam(proc, "shim_interval", 1.0f);
+        // Let the editor's timer / parameter callbacks run briefly
+        juce::Thread::sleep(20);
+    }
+    editor.reset();
+
+    std::cout << "  [OK] editor instantiates and survives all 7 modes\n";
+}
+
+void testUserIrFile()
+{
+    // Write a small test IR WAV (0.5 s decaying noise) to the temp directory
+    juce::File irFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("sdverb_test_ir.wav");
+    {
+        juce::AudioBuffer<float> data(2, 22050);
+        for (int n = 0; n < 22050; ++n)
+        {
+            const float env = std::pow(10.0f, -3.0f * static_cast<float>(n) / 22050.0f);
+            const float noise = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX) * 2.0f - 1.0f;
+            data.setSample(0, n, noise * env * 0.5f);
+            data.setSample(1, n, noise * env * 0.5f);
+        }
+        juce::WavAudioFormat wavFormat;
+        std::unique_ptr<juce::FileOutputStream> outStream(irFile.createOutputStream());
+        CHECK(outStream != nullptr);
+        std::unique_ptr<juce::AudioFormatWriter> writer(
+            wavFormat.createWriterFor(outStream.release(), 44100.0, 2, 16, {}, 0));
+        CHECK(writer != nullptr);
+        CHECK(writer->writeFromAudioSampleBuffer(data, 0, data.getNumSamples()));
+    }
+
+    SDVerbAudioProcessor proc;
+    CHECK(proc.loadUserIrFile(irFile));
+    CHECK(proc.hasUserIr());
+    CHECK(proc.getCurrentIrDisplayName() == irFile.getFileName());
+    CHECK(proc.getUserIrPath() == irFile.getFullPathName());
+    checkNear(getPlain(proc, "ir_select"), 3.0f, 0.5f, "ir_select User File");
+
+    // The user IR convolves: finite, non-zero output
+    setParam(proc, "algo", 6.0f);
+    setParam(proc, "size", 100.0f);
+    setParam(proc, "decay", 2.0f);
+    setParam(proc, "mix", 100.0f);
+    setParam(proc, "gate_enabled", 0.0f);
+    setParam(proc, "duck_amount", 0.0f);
+    setParam(proc, "predelay", 0.0f);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double energy = 0.0;
+    const int total = static_cast<int>(2.0 * kSampleRate);
+    for (int s = 0; s < total; s += 512)
+    {
+        buf.clear();
+        if (s == 0)
+            buf.setSample(0, 0, 1.0f);
+        proc.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 512; ++n)
+            {
+                const float v = buf.getSample(ch, n);
+                CHECK(std::isfinite(v));
+                energy += static_cast<double>(v) * v;
+            }
+    }
+    CHECK(energy > 1.0e-6);
+
+    // Loading a missing file fails and keeps the previous IR
+    CHECK(!proc.loadUserIrFile(juce::File("/nonexistent/sdverb_ir.wav")));
+    CHECK(proc.hasUserIr());
+    CHECK(proc.getUserIrPath() == irFile.getFullPathName());
+
+    // State round-trip keeps the user IR path
+    juce::MemoryBlock state;
+    proc.getStateInformation(state);
+    {
+        SDVerbAudioProcessor restored;
+        restored.setStateInformation(state.getData(), static_cast<int>(state.getSize()));
+        CHECK(restored.hasUserIr());
+        CHECK(restored.getUserIrPath() == irFile.getFullPathName());
+        checkNear(getPlain(restored, "ir_select"), 3.0f, 0.5f, "restored ir_select");
+    }
+
+    // A saved path that no longer exists falls back to the built-in Hall IR
+    {
+        std::unique_ptr<juce::XmlElement> xml(
+            juce::AudioProcessor::getXmlFromBinary(state.getData(), static_cast<int>(state.getSize())));
+        CHECK(xml != nullptr);
+        xml->setAttribute("userIrPath", "/nonexistent/sdverb_ir.wav");
+        juce::MemoryBlock state2;
+        juce::AudioProcessor::copyXmlToBinary(*xml, state2);
+
+        SDVerbAudioProcessor restored;
+        restored.setStateInformation(state2.getData(), static_cast<int>(state2.getSize()));
+        CHECK(!restored.hasUserIr());
+        checkNear(getPlain(restored, "ir_select"), 2.0f, 0.5f, "ir_select fallback to Hall");
+        restored.prepareToPlay(kSampleRate, 512);
+        buf.clear();
+        buf.setSample(0, 0, 1.0f);
+        restored.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 512; ++n)
+                CHECK(std::isfinite(buf.getSample(ch, n)));
+    }
+
+    irFile.deleteFile();
+    std::cout << "  [OK] user IR file load, state round-trip, missing-file fallback to Hall\n";
+}
 } // namespace
 
 int main()
@@ -235,6 +581,9 @@ int main()
     testStereoWidth();
     testNonFiniteInputGuard();
     testTailLength();
+    testConvolution();
+    testEditor();
+    testUserIrFile();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;
