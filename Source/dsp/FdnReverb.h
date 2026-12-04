@@ -53,6 +53,25 @@ struct BiquadFilter
         a2 = static_cast<float>((1.0 - alpha) * a0Inv);
     }
 
+    // RBJ peaking EQ (used by WetEq for the 500 Hz mid cut/boost).
+    void setPeaking(double sampleRate, float freqHz, float gainDb, float q) noexcept
+    {
+        const double clampedFreq = std::clamp(static_cast<double>(freqHz), 10.0, sampleRate * 0.49);
+        const double safeQ = std::max(0.1, static_cast<double>(q));
+        const double w0 = 2.0 * 3.14159265358979323846 * clampedFreq / sampleRate;
+        const double cosW0 = std::cos(w0);
+        const double sinW0 = std::sin(w0);
+        const double alpha = sinW0 / (2.0 * safeQ);
+        const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+        const double a0Inv = 1.0 / (1.0 + alpha / a);
+
+        b0 = static_cast<float>((1.0 + alpha * a) * a0Inv);
+        b1 = static_cast<float>((-2.0 * cosW0) * a0Inv);
+        b2 = static_cast<float>((1.0 - alpha * a) * a0Inv);
+        a1 = static_cast<float>((-2.0 * cosW0) * a0Inv);
+        a2 = static_cast<float>((1.0 - alpha / a) * a0Inv);
+    }
+
     inline float process(float x) noexcept
     {
         const float y = b0 * x + z1;
@@ -215,6 +234,147 @@ private:
     int lofiHoldInterval = 3;
     int lofiCounter = 0;
     float lofiHoldL = 0.0f, lofiHoldR = 0.0f;
+};
+
+/**
+ * v1.3.0 wet-path processors (all allocation-free on the audio thread).
+ *
+ * WetEq: HPF / LPF / 500 Hz peaking EQ applied to the Wet signal only, so the
+ * Dry signal is never coloured. The 500 Hz mid cut follows the wiki
+ * guideline of cutting the low/mid band (~500 Hz) out of the reverb tail.
+ *
+ * EarlyReflections: four fixed taps (5 / 11 / 19 / 29 ms) mixed into the Wet
+ * signal. Amount 0% is a true bypass (no taps, no level change).
+ *
+ * WetDelayLR: delays only the right Wet channel by 0-40 ms (L/R delay
+ * offset / doubling; ~20 ms is the wiki guideline). Delay 0 ms is a bypass.
+ */
+struct WetEq
+{
+    void prepare(double newSampleRate) noexcept
+    {
+        sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
+        lastHpfHz = -1.0f;
+        lastLpfHz = -1.0f;
+        lastMidDb = -999.0f;
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        hpfL.reset(); hpfR.reset();
+        lpfL.reset(); lpfR.reset();
+        midL.reset(); midR.reset();
+    }
+
+    void update(float hpfHz, float lpfHz, float midDb) noexcept
+    {
+        if (std::abs(hpfHz - lastHpfHz) > 0.01f)
+        {
+            lastHpfHz = hpfHz;
+            hpfL.setHighPass(sampleRate, hpfHz);
+            hpfR.setHighPass(sampleRate, hpfHz);
+        }
+        if (std::abs(lpfHz - lastLpfHz) > 0.01f)
+        {
+            lastLpfHz = lpfHz;
+            lpfL.setLowPass(sampleRate, lpfHz);
+            lpfR.setLowPass(sampleRate, lpfHz);
+        }
+        if (std::abs(midDb - lastMidDb) > 0.01f)
+        {
+            lastMidDb = midDb;
+            midL.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
+            midR.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
+        }
+    }
+
+    inline void processSample(float inL, float inR, float& outL, float& outR) noexcept
+    {
+        outL = midL.process(lpfL.process(hpfL.process(inL)));
+        outR = midR.process(lpfR.process(hpfR.process(inR)));
+    }
+
+private:
+    double sampleRate = 44100.0;
+    BiquadFilter hpfL, hpfR, lpfL, lpfR, midL, midR;
+    float lastHpfHz = -1.0f, lastLpfHz = -1.0f, lastMidDb = -999.0f;
+};
+
+struct EarlyReflections
+{
+    static constexpr std::array<float, 4> kTapMs = { 5.0f, 11.0f, 19.0f, 29.0f };
+    static constexpr std::array<float, 4> kTapGain = { 0.50f, 0.35f, 0.25f, 0.18f };
+
+    void prepare(double newSampleRate) noexcept
+    {
+        sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
+        const int maxSamples = static_cast<int>(std::ceil(0.064 * std::max(sampleRate, 192000.0))) + 16;
+        tapL.allocate(maxSamples);
+        tapR.allocate(maxSamples);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        tapL.reset();
+        tapR.reset();
+    }
+
+    inline void process(float inL, float inR, float amountPercent, float& outL, float& outR) noexcept
+    {
+        tapL.push(inL);
+        tapR.push(inR);
+        const float amt = std::clamp(amountPercent * 0.01f, 0.0f, 1.0f);
+        if (amt <= 0.0f)
+        {
+            outL = 0.0f;
+            outR = 0.0f;
+            return;
+        }
+        float sumL = 0.0f, sumR = 0.0f;
+        for (int i = 0; i < 4; ++i)
+        {
+            const float d = kTapMs[static_cast<size_t>(i)] * 0.001f * static_cast<float>(sampleRate);
+            sumL += kTapGain[static_cast<size_t>(i)] * tapL.readLinear(d);
+            sumR += kTapGain[static_cast<size_t>(i)] * tapR.readLinear(d);
+        }
+        // Overall 0.5 keeps the summed taps below the direct wet level
+        outL = 0.5f * amt * sumL;
+        outR = 0.5f * amt * sumR;
+    }
+
+private:
+    double sampleRate = 44100.0;
+    DelayLine tapL, tapR;
+};
+
+struct WetDelayLR
+{
+    void prepare(double newSampleRate) noexcept
+    {
+        sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
+        const int maxSamples = static_cast<int>(std::ceil(0.048 * std::max(sampleRate, 192000.0))) + 16;
+        delayR.allocate(maxSamples);
+        reset();
+    }
+
+    void reset() noexcept { delayR.reset(); }
+
+    inline void process(float inL, float inR, float delayMs, float& outL, float& outR) noexcept
+    {
+        outL = inL;
+        const float delaySamples = std::clamp(delayMs, 0.0f, 40.0f) * 0.001f * static_cast<float>(sampleRate);
+        if (delaySamples >= 1.0f)
+            outR = delayR.readLinear(delaySamples);
+        else
+            outR = inR;
+        delayR.push(inR);
+    }
+
+private:
+    double sampleRate = 44100.0;
+    DelayLine delayR;
 };
 
 /**

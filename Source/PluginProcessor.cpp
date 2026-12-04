@@ -41,6 +41,16 @@ SDVerbAudioProcessor::SDVerbAudioProcessor()
     shimIntervalParam = apvts.getRawParameterValue("shim_interval");
     irSelectParam    = apvts.getRawParameterValue("ir_select");
     irReverseParam   = apvts.getRawParameterValue("ir_reverse");
+    bpmManualParam   = apvts.getRawParameterValue("bpm_manual");
+    bpmHostParam     = apvts.getRawParameterValue("bpm_host");
+    decaySyncParam   = apvts.getRawParameterValue("decay_sync");
+    wetHpfParam      = apvts.getRawParameterValue("wet_hpf");
+    wetLpfParam      = apvts.getRawParameterValue("wet_lpf");
+    wetMidParam      = apvts.getRawParameterValue("wet_mid");
+    erAmountParam    = apvts.getRawParameterValue("er_amount");
+    freezeParam      = apvts.getRawParameterValue("freeze");
+    duckModeParam    = apvts.getRawParameterValue("duck_mode");
+    lrDelayParam     = apvts.getRawParameterValue("lr_delay");
 
     // Rebuild the convolution IR when a relevant parameter changes
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source)
@@ -75,7 +85,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("pdly_rate", 1), "Pre-Delay Rate",
-        juce::StringArray { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8" }, 1));
+        juce::StringArray { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/8D", "1/4D" }, 1));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("damping", 1), "Damping",
@@ -157,6 +167,50 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID("ir_reverse", 1), "IR Reverse", false));
 
+    // --- v1.3.0 parameters (appended at the end; existing order is unchanged) ---
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("bpm_manual", 1), "Manual BPM",
+        juce::NormalisableRange<float>(20.0f, 300.0f, 0.5f), 120.0f,
+        juce::AudioParameterFloatAttributes().withLabel("BPM")));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("bpm_host", 1), "Use Host BPM", true));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("decay_sync", 1), "Decay Sync", false));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("wet_hpf", 1), "Wet Low Cut",
+        juce::NormalisableRange<float>(20.0f, 1000.0f, 1.0f, 0.35f), 20.0f,
+        juce::AudioParameterFloatAttributes().withLabel("Hz")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("wet_lpf", 1), "Wet High Cut",
+        juce::NormalisableRange<float>(1000.0f, 20000.0f, 1.0f, 0.35f), 20000.0f,
+        juce::AudioParameterFloatAttributes().withLabel("Hz")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("wet_mid", 1), "Wet Mid 500Hz",
+        juce::NormalisableRange<float>(-24.0f, 6.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("er_amount", 1), "Early Refl",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("freeze", 1), "Freeze", false));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("duck_mode", 1), "Duck Mode",
+        juce::StringArray { "Single", "2-Stage" }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("lr_delay", 1), "L/R Delay",
+        juce::NormalisableRange<float>(0.0f, 40.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("ms")));
+
     return { params.begin(), params.end() };
 }
 
@@ -166,6 +220,9 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     reverbEngine.prepare(safeSr);
     gateDucker.prepare(safeSr);
+    wetEq.prepare(safeSr);
+    earlyRefl.prepare(safeSr);
+    wetDelay.prepare(safeSr);
     scopeFifo.reset();
 
     // Convolution (CONV mode, zero latency). The IR buffers hold at least one
@@ -197,6 +254,12 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     mixSmooth.reset(safeSr, smoothTimeSec);
     modDepthSmooth.reset(safeSr, smoothTimeSec);
     shimAmountSmooth.reset(safeSr, smoothTimeSec);
+    bpmManualSmooth.reset(safeSr, smoothTimeSec);
+    wetHpfSmooth.reset(safeSr, smoothTimeSec);
+    wetLpfSmooth.reset(safeSr, smoothTimeSec);
+    wetMidSmooth.reset(safeSr, smoothTimeSec);
+    erAmountSmooth.reset(safeSr, smoothTimeSec);
+    lrDelaySmooth.reset(safeSr, smoothTimeSec);
 
     sizeSmooth.setCurrentAndTargetValue(sizeParam->load());
     decaySmooth.setCurrentAndTargetValue(decayParam->load());
@@ -212,6 +275,12 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     mixSmooth.setCurrentAndTargetValue(mixParam->load());
     modDepthSmooth.setCurrentAndTargetValue(modDepthParam->load());
     shimAmountSmooth.setCurrentAndTargetValue(shimAmountParam->load());
+    bpmManualSmooth.setCurrentAndTargetValue(bpmManualParam->load());
+    wetHpfSmooth.setCurrentAndTargetValue(wetHpfParam->load());
+    wetLpfSmooth.setCurrentAndTargetValue(wetLpfParam->load());
+    wetMidSmooth.setCurrentAndTargetValue(wetMidParam->load());
+    erAmountSmooth.setCurrentAndTargetValue(erAmountParam->load());
+    lrDelaySmooth.setCurrentAndTargetValue(lrDelayParam->load());
 
     // 8 ms downsampling window for 160-point visualizer
     scopeSamplesPerPoint = std::max(1, static_cast<int>(std::round(0.008 * safeSr)));
@@ -229,6 +298,9 @@ void SDVerbAudioProcessor::releaseResources()
 {
     reverbEngine.reset();
     gateDucker.reset();
+    wetEq.reset();
+    earlyRefl.reset();
+    wetDelay.reset();
     convolution.reset();
     convWetPost.reset();
 }
@@ -274,7 +346,8 @@ sdverb::FdnReverb::Algorithm SDVerbAudioProcessor::algoFromIndex(int idx) noexce
 sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     float dryL, float dryR, float wetL, float wetR,
     bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
-    float width, float mix, bool isPlaying, float& outL, float& outR)
+    float width, float mix, bool isPlaying, float& outL, float& outR,
+    int duckMode, float lrDelayMs)
 {
     // 2. Envelope Follower + Gate & Hold + Ducking
     auto gdResult = gateDucker.processSample(dryL, dryR, gateEnabled, gateThresh, holdSamples, gateRelMs, duckAmt);
@@ -283,12 +356,36 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     wetL *= vcaGain;
     wetR *= vcaGain;
 
-    // 3. Stereo Width (M/S)
+    // 3. Stereo Width (M/S). 2-Stage ducking (v1.3.0): while the ducker is
+    // active, the second stage widens the tail further (side grows as the
+    // duck gain falls) and applies a second, shallower duck on top.
     const float mid  = 0.5f * (wetL + wetR);
     const float side = 0.5f * (wetL - wetR);
-    const float w    = width * 0.01f;
-    const float widL = mid + w * side;
-    const float widR = mid - w * side;
+    float w = width * 0.01f;
+    float widL = mid + w * side;
+    float widR = mid - w * side;
+    if (duckMode == 1)
+    {
+        const float duckDepth = 1.0f - gdResult.duckGain;
+        if (duckDepth > 0.0f)
+        {
+            const float w2 = w * (1.0f + 0.5f * duckDepth);
+            widL = mid + w2 * side;
+            widR = mid - w2 * side;
+            const float stage2Gain = 1.0f - 0.3f * std::clamp(duckAmt * 0.01f, 0.0f, 1.0f) * duckDepth;
+            widL *= stage2Gain;
+            widR *= stage2Gain;
+        }
+    }
+
+    // 3b. L/R delay offset (v1.3.0): delays only the right wet channel,
+    // applied after width so the dry signal is never delayed.
+    {
+        float dL = 0.0f, dR = 0.0f;
+        wetDelay.process(widL, widR, lrDelayMs, dL, dR);
+        widL = dL;
+        widR = dR;
+    }
 
     // 4. Dry / Wet Mix
     const float m = mix * 0.01f;
@@ -360,6 +457,12 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     mixSmooth.setTargetValue(mixParam->load());
     modDepthSmooth.setTargetValue(modDepthParam->load());
     shimAmountSmooth.setTargetValue(shimAmountParam->load());
+    bpmManualSmooth.setTargetValue(bpmManualParam->load());
+    wetHpfSmooth.setTargetValue(wetHpfParam->load());
+    wetLpfSmooth.setTargetValue(wetLpfParam->load());
+    wetMidSmooth.setTargetValue(wetMidParam->load());
+    erAmountSmooth.setTargetValue(erAmountParam->load());
+    lrDelaySmooth.setTargetValue(lrDelayParam->load());
 
     const bool pdlySync    = pdlySyncParam->load() >= 0.5f;
     const int  pdlyRateIdx = static_cast<int>(pdlyRateParam->load());
@@ -367,20 +470,34 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const bool gateEnabled = gateEnabledParam->load() >= 0.5f;
     const bool gateSync    = gateSyncParam->load() >= 0.5f;
     const int  gateRateIdx = static_cast<int>(gateRateParam->load());
+    const bool decaySync    = decaySyncParam->load() >= 0.5f;
+    const bool freezeOn     = freezeParam->load() >= 0.5f;
+    const bool bpmHostOn    = bpmHostParam->load() >= 0.5f;
+    const int  duckMode     = juce::jlimit(0, 1, static_cast<int>(duckModeParam->load()));
 
-    // Retrieve DAW BPM (fallback 120.0) and transport playing state
+    // Retrieve DAW BPM and transport playing state. v1.3.0: when "Use Host
+    // BPM" is off (or the host gives no BPM), the Manual BPM knob is used.
     double bpm = 120.0;
+    bool hostBpmValid = false;
     bool isPlaying = true;
     if (auto* ph = getPlayHead())
     {
         if (const auto pos = ph->getPosition())
         {
             if (pos->getBpm().hasValue() && *pos->getBpm() > 0.0)
+            {
                 bpm = *pos->getBpm();
+                hostBpmValid = true;
+            }
             isPlaying = pos->getIsPlaying();
         }
     }
+    const double manualBpm = static_cast<double>(bpmManualSmooth.getNextValue());
+    const double effBpm = (bpmHostOn && hostBpmValid) ? bpm : manualBpm;
+    bpm = effBpm;
     lastBpmAtomic.store(bpm, std::memory_order_relaxed);
+    // Decay Sync (v1.3.0): 60 / BPM * 10 s, capped at 5.0 s (see RateTables)
+    const float syncDecaySec = sdverb::decaySyncSeconds(bpm);
 
     const float* inL = buffer.getReadPointer(0);
     const float* inR = (numInputChannels >= 2) ? buffer.getReadPointer(1) : inL;
@@ -426,6 +543,7 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 decaySmooth.getNextValue();
                 modDepthSmooth.getNextValue();
                 shimAmountSmooth.getNextValue();
+                bpmManualSmooth.getNextValue();
 
                 reverbEngine.updateFilters(curHpf, curLpf);
                 float filtL = 0.0f, filtR = 0.0f;
@@ -456,6 +574,11 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 const float curDuckAmt    = duckAmountSmooth.getNextValue();
                 const float curWidth      = widthSmooth.getNextValue();
                 const float curMix        = mixSmooth.getNextValue();
+                const float curWetHpf     = wetHpfSmooth.getNextValue();
+                const float curWetLpf     = wetLpfSmooth.getNextValue();
+                const float curWetMid     = wetMidSmooth.getNextValue();
+                const float curErAmount   = erAmountSmooth.getNextValue();
+                const float curLrDelay    = lrDelaySmooth.getNextValue();
 
                 const int holdSamples = gateSync
                     ? syncHoldSamples
@@ -466,10 +589,20 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 const float dampAlpha = reverbEngine.getDampingAlpha(curDamping);
                 convWetPost.processSample(wetL, wetR, dampAlpha, lofiEnabled, wetL, wetR);
 
+                // v1.3.0 wet path: early reflections + wet-only EQ (Freeze is
+                // not applied to CONV: the IR tail cannot be held by the core)
+                float erL = 0.0f, erR = 0.0f;
+                earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+                wetL += erL;
+                wetR += erR;
+                wetEq.update(curWetHpf, curWetLpf, curWetMid);
+                wetEq.processSample(wetL, wetR, wetL, wetR);
+
                 lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
                                                gateEnabled, curGateThresh, holdSamples,
                                                curGateRelMs, curDuckAmt, curWidth, curMix,
-                                               isPlaying, outL[idx], outR[idx]);
+                                               isPlaying, outL[idx], outR[idx],
+                                               duckMode, curLrDelay);
             }
         }
 
@@ -489,7 +622,13 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const float dryR = std::isfinite(inR[i]) ? inR[i] : 0.0f;
 
         const float curSize       = sizeSmooth.getNextValue();
-        const float curDecay      = decaySmooth.getNextValue();
+        const float curDecayRaw   = decaySmooth.getNextValue();
+        // v1.3.0: Decay Sync overrides the Decay knob; Freeze feeds the core
+        // silence and holds the feedback at a 30 s decay so the tail sustains
+        const float curDecay      = decaySync ? syncDecaySec : curDecayRaw;
+        const float coreDecay     = freezeOn ? 30.0f : curDecay;
+        const float coreInL       = freezeOn ? 0.0f : dryL;
+        const float coreInR       = freezeOn ? 0.0f : dryR;
         const float curPredelay   = pdlySync ? syncPreDelayMs : predelaySmooth.getNextValue();
         const float curDamping    = dampingSmooth.getNextValue();
         const float curHpf        = inHpfSmooth.getNextValue();
@@ -502,6 +641,11 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         const float curMix        = mixSmooth.getNextValue();
         const float curModDepth   = modDepthSmooth.getNextValue();
         const float curShimAmount = shimAmountSmooth.getNextValue();
+        const float curWetHpf     = wetHpfSmooth.getNextValue();
+        const float curWetLpf     = wetLpfSmooth.getNextValue();
+        const float curWetMid     = wetMidSmooth.getNextValue();
+        const float curErAmount   = erAmountSmooth.getNextValue();
+        const float curLrDelay    = lrDelaySmooth.getNextValue();
 
         // Update input filter coefficients if changed
         reverbEngine.updateFilters(curHpf, curLpf);
@@ -514,14 +658,23 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         // 1. Reverb Core (MOD / SHIMMER values are ignored by the other modes)
         float wetL = 0.0f;
         float wetR = 0.0f;
-        reverbEngine.processSample(dryL, dryR, curPredelay, curSize, curDecay, curDamping,
+        reverbEngine.processSample(coreInL, coreInR, curPredelay, curSize, coreDecay, curDamping,
                                    lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio);
+
+        // 1b. v1.3.0 wet path: early reflections + wet-only EQ
+        float erL = 0.0f, erR = 0.0f;
+        earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+        wetL += erL;
+        wetR += erR;
+        wetEq.update(curWetHpf, curWetLpf, curWetMid);
+        wetEq.processSample(wetL, wetR, wetL, wetR);
 
         // 2-6. Gate & Ducking -> Width -> Mix -> Scope -> Silence detection
         lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
                                        gateEnabled, curGateThresh, holdSamples,
                                        curGateRelMs, curDuckAmt, curWidth, curMix,
-                                       isPlaying, outL[i], outR[i]);
+                                       isPlaying, outL[i], outR[i],
+                                       duckMode, curLrDelay);
     }
 
     gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
@@ -531,7 +684,15 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
 double SDVerbAudioProcessor::getTailLengthSeconds() const
 {
-    const float decay = (decayParam != nullptr) ? decayParam->load() : 0.80f;
+    // Freeze holds the tail indefinitely (reported as 30 s, the core decay)
+    if (freezeParam != nullptr && freezeParam->load() >= 0.5f)
+        return 30.0;
+    float decay = (decayParam != nullptr) ? decayParam->load() : 0.80f;
+    if (decaySyncParam != nullptr && decaySyncParam->load() >= 0.5f)
+    {
+        const double bpm = lastBpmAtomic.load(std::memory_order_relaxed);
+        decay = sdverb::decaySyncSeconds(bpm);
+    }
     float pre = (predelayParam != nullptr) ? predelayParam->load() * 0.001f : 0.01f;
     if (pdlySyncParam != nullptr && pdlySyncParam->load() >= 0.5f && pdlyRateParam != nullptr)
     {
@@ -602,6 +763,16 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("shim_interval", static_cast<float>(p.shimInterval));
     setParamValue("ir_select",    static_cast<float>(p.irSelect));
     setParamValue("ir_reverse",   p.irReverse ? 1.0f : 0.0f);
+    setParamValue("bpm_manual",   p.bpmManual);
+    setParamValue("bpm_host",     p.bpmHost ? 1.0f : 0.0f);
+    setParamValue("decay_sync",   p.decaySync ? 1.0f : 0.0f);
+    setParamValue("wet_hpf",      p.wetHpf);
+    setParamValue("wet_lpf",      p.wetLpf);
+    setParamValue("wet_mid",      p.wetMid);
+    setParamValue("er_amount",    p.erAmount);
+    setParamValue("freeze",       p.freeze ? 1.0f : 0.0f);
+    setParamValue("duck_mode",    static_cast<float>(p.duckMode));
+    setParamValue("lr_delay",     p.lrDelay);
 }
 
 const juce::String SDVerbAudioProcessor::getProgramName(int index)

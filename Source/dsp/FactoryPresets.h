@@ -11,7 +11,7 @@ struct FactoryPreset
     float decay;        // 0.05..5.0 s
     bool pdlySync;
     float predelay;     // 0..100 ms
-    int pdlyRate;       // 0..5 (1/64, 1/32, 1/16T, 1/16, 1/8T, 1/8)
+    int pdlyRate;       // 0..9 (1/64, 1/32, 1/16T, 1/16, 1/8T, 1/8, 1/4, 1/2, 1/8D, 1/4D)
     float damping;      // 0..100 %
     float inHpf;        // 20..1000 Hz
     float inLpf;        // 1000..20000 Hz
@@ -30,24 +30,37 @@ struct FactoryPreset
     int shimInterval;   // 0..2 (+12, +7, +19) (SHIMMER only)
     int irSelect;       // 0..3 (Room, Plate, Hall, User File) (CONV only)
     bool irReverse;     // reverse the IR before loading (CONV only)
+    // v1.3.0 (appended; existing field order is unchanged)
+    float bpmManual;    // 20..300 BPM (manual BPM when Use Host BPM is off)
+    bool bpmHost;       // use the DAW playhead BPM when available
+    bool decaySync;     // Decay follows 60 / BPM * 10 s (capped at 5.0 s)
+    float wetHpf;       // 20..1000 Hz (wet-only low cut)
+    float wetLpf;       // 1000..20000 Hz (wet-only high cut)
+    float wetMid;       // -24..+6 dB at 500 Hz (wet-only mid cut/boost)
+    float erAmount;     // 0..100 % early reflections
+    bool freeze;        // hold the tail (FDN / Schroeder cores; CONV ignores it)
+    int duckMode;       // 0 = Single, 1 = 2-Stage
+    float lrDelay;      // 0..40 ms right-channel wet delay offset
 };
 
 inline constexpr FactoryPreset kFactoryPresets[] = {
-    { "Default (Init)",                 0, 35.0f, 0.80f, false, 10.0f, 1, 40.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 100.0f, 30.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Main Lead - Tight Ducking",      0, 38.0f, 0.75f, false, 12.0f, 1, 35.0f, 220.0f, 11000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 55.0f, false, 115.0f, 28.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Main Lead - 1/16 Gate",          0, 42.0f, 1.10f, false,  0.0f, 1, 30.0f, 250.0f, 12000.0f, true,  -28.0f, true,   80.0f, 1,  25.0f, 20.0f, false, 120.0f, 32.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Harmony / Backing - Wide",       0, 55.0f, 1.15f, false, 18.0f, 1, 55.0f, 300.0f,  8500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 30.0f, false, 165.0f, 35.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Vocal - Short Room + Duck",      0, 40.0f, 0.90f, false, 20.0f, 1, 45.0f, 180.0f,  9500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 45.0f, false, 110.0f, 26.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Drum Snare - Gated Metal",       1, 52.0f, 1.60f, false,  5.0f, 1, 20.0f, 200.0f, 14000.0f, true,  -26.0f, false, 120.0f, 1,  35.0f,  0.0f, false, 135.0f, 38.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Drum Kit - Tight Room",          0, 22.0f, 0.38f, false,  4.0f, 1, 50.0f, 160.0f,  9000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 15.0f, false,  90.0f, 20.0f,   0.0f,   0.0f, 0, 2, false },
-    { "SE / Synth Hit - Metallic Tail", 1, 78.0f, 2.40f, false, 15.0f, 1, 15.0f, 140.0f, 16000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 150.0f, 40.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Main Lead - 1/16 Sync Pre-Delay",0, 36.0f, 0.65f, true,  10.0f, 3, 35.0f, 220.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 40.0f, false, 120.0f, 32.0f,   0.0f,   0.0f, 0, 2, false },
-    { "SE / Retro - Lo-Fi Metal",       1, 65.0f, 1.80f, false,  8.0f, 1, 30.0f, 240.0f, 10000.0f, true,  -28.0f, true,   80.0f, 4,  35.0f,  0.0f, true,  140.0f, 38.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Vocal - Bright Plate",           2, 45.0f, 1.20f, false, 15.0f, 1, 25.0f, 200.0f, 14000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 30.0f, false, 120.0f, 30.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Pad - Modulated Hall",           3, 70.0f, 2.80f, false, 20.0f, 1, 45.0f, 120.0f,  9000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 150.0f, 40.0f,  60.0f,   0.0f, 0, 2, false },
-    { "Pad - Shimmer +12",              4, 65.0f, 2.20f, false, 10.0f, 1, 35.0f, 150.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 140.0f, 45.0f,   0.0f,  70.0f, 0, 2, false },
-    { "SE / Retro - Spring",            5, 55.0f, 1.40f, false,  5.0f, 1, 20.0f, 200.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, true,  130.0f, 38.0f,   0.0f,   0.0f, 0, 2, false },
-    { "Hall - Convolution",             6, 100.0f, 2.00f, false, 15.0f, 1, 30.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 120.0f, 35.0f,   0.0f,   0.0f, 0, 2, false }
+    { "Default (Init)",                 0, 35.0f, 0.80f, false, 10.0f, 1, 40.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 100.0f, 30.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Main Lead - Tight Ducking",      0, 38.0f, 0.75f, false, 12.0f, 1, 35.0f, 220.0f, 11000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 55.0f, false, 115.0f, 28.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Main Lead - 1/16 Gate",          0, 42.0f, 1.10f, false,  0.0f, 1, 30.0f, 250.0f, 12000.0f, true,  -28.0f, true,   80.0f, 1,  25.0f, 20.0f, false, 120.0f, 32.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Harmony / Backing - Wide",       0, 55.0f, 1.15f, false, 18.0f, 1, 55.0f, 300.0f,  8500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 30.0f, false, 165.0f, 35.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Vocal - Short Room + Duck",      0, 40.0f, 0.90f, false, 20.0f, 1, 45.0f, 180.0f,  9500.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 45.0f, false, 110.0f, 26.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Drum Snare - Gated Metal",       1, 52.0f, 1.60f, false,  5.0f, 1, 20.0f, 200.0f, 14000.0f, true,  -26.0f, false, 120.0f, 1,  35.0f,  0.0f, false, 135.0f, 38.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Drum Kit - Tight Room",          0, 22.0f, 0.38f, false,  4.0f, 1, 50.0f, 160.0f,  9000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 15.0f, false,  90.0f, 20.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "SE / Synth Hit - Metallic Tail", 1, 78.0f, 2.40f, false, 15.0f, 1, 15.0f, 140.0f, 16000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 150.0f, 40.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Main Lead - 1/16 Sync Pre-Delay",0, 36.0f, 0.65f, true,  10.0f, 3, 35.0f, 220.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 40.0f, false, 120.0f, 32.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "SE / Retro - Lo-Fi Metal",       1, 65.0f, 1.80f, false,  8.0f, 1, 30.0f, 240.0f, 10000.0f, true,  -28.0f, true,   80.0f, 4,  35.0f,  0.0f, true,  140.0f, 38.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Vocal - Bright Plate",           2, 45.0f, 1.20f, false, 15.0f, 1, 25.0f, 200.0f, 14000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 30.0f, false, 120.0f, 30.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Pad - Modulated Hall",           3, 70.0f, 2.80f, false, 20.0f, 1, 45.0f, 120.0f,  9000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 150.0f, 40.0f,  60.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Pad - Shimmer +12",              4, 65.0f, 2.20f, false, 10.0f, 1, 35.0f, 150.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 140.0f, 45.0f,   0.0f,  70.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "SE / Retro - Spring",            5, 55.0f, 1.40f, false,  5.0f, 1, 20.0f, 200.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, true,  130.0f, 38.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Hall - Convolution",             6, 100.0f, 2.00f, false, 15.0f, 1, 30.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 120.0f, 35.0f,   0.0f,   0.0f, 0, 2, false , 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 0.0f, false, 0, 0.0f },
+    { "Vocal - BPM Sync + Wet EQ",      0, 40.0f, 0.90f, true,  10.0f, 3, 40.0f, 180.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f, 45.0f, false, 120.0f, 30.0f,   0.0f,   0.0f, 0, 2, false, 140.0f, true, true, 100.0f, 14000.0f, -6.0f, 25.0f, false, 1, 20.0f },
+    { "Pad - Wide Early Tail",          0, 60.0f, 2.00f, false,  5.0f, 1, 30.0f, 120.0f, 12000.0f, false, -24.0f, false,  80.0f, 1,  30.0f,  0.0f, false, 140.0f, 45.0f,   0.0f,   0.0f, 0, 2, false, 120.0f, true, false, 20.0f, 20000.0f, 0.0f, 40.0f, false, 0, 20.0f }
 };
 
 inline constexpr int kNumFactoryPresets = static_cast<int>(sizeof(kFactoryPresets) / sizeof(kFactoryPresets[0]));

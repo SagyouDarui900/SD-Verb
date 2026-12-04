@@ -5,7 +5,7 @@
 namespace
 {
 constexpr int kBaseWidth  = 720;
-constexpr int kBaseHeight = 470;
+constexpr int kBaseHeight = 560;
 constexpr int kVisHeight  = 172;
 
 void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
@@ -56,8 +56,8 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     if (auto* boundsConstrainer = getConstrainer())
     {
         boundsConstrainer->setFixedAspectRatio(static_cast<double>(kBaseWidth) / static_cast<double>(kBaseHeight));
-        boundsConstrainer->setMinimumSize(540, 353);
-        boundsConstrainer->setMaximumSize(1440, 940);
+        boundsConstrainer->setMinimumSize(540, 420);
+        boundsConstrainer->setMaximumSize(1440, 1120);
     }
     setSize(kBaseWidth, kBaseHeight);
 
@@ -117,15 +117,15 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     setupKnob(predelayRateKnob, "pdly_rate", "PRE-DLY",
               [](double v)
               {
-                  static const char* kPdlyRates[6] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8" };
-                  const int idx = juce::jlimit(0, 5, static_cast<int>(std::round(v)));
+                  static const char* kPdlyRates[10] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/8D", "1/4D" };
+                  const int idx = juce::jlimit(0, 9, static_cast<int>(std::round(v)));
                   return juce::String(kPdlyRates[idx]);
               },
               [](const juce::String& text) -> double
               {
-                  static const char* kPdlyRates[6] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8" };
+                  static const char* kPdlyRates[10] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/8D", "1/4D" };
                   const auto trimmed = text.trim();
-                  for (int i = 0; i < 6; ++i)
+                  for (int i = 0; i < 10; ++i)
                   {
                       if (trimmed.equalsIgnoreCase(kPdlyRates[i]))
                           return static_cast<double>(i);
@@ -271,11 +271,59 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
 
+    // v1.3.0 bottom strip: WET & SYNC
+    addAndMakeVisible(freezeButton);
+    freezeButton.setClickingTogglesState(true);
+    freezeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        audioProcessor.getAPVTS(), "freeze", freezeButton);
+
+    addAndMakeVisible(decaySyncButton);
+    decaySyncButton.setClickingTogglesState(true);
+    decaySyncAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        audioProcessor.getAPVTS(), "decay_sync", decaySyncButton);
+
+    addAndMakeVisible(bpmHostButton);
+    bpmHostButton.setClickingTogglesState(true);
+    bpmHostAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        audioProcessor.getAPVTS(), "bpm_host", bpmHostButton);
+
+    addAndMakeVisible(duckModeBox);
+    duckModeBox.addItem("DUCK: SINGLE", 1);
+    duckModeBox.addItem("DUCK: 2-STAGE", 2);
+    duckModeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "duck_mode", duckModeBox);
+
+    setupKnob(bpmManualKnob, "bpm_manual", "BPM",
+              [](double v) { return juce::String(v, 1) + " BPM"; },
+              parseStandardUnitValue);
+    setupKnob(wetHpfKnob, "wet_hpf", "WET LOW",
+              [](double v) { return juce::String(static_cast<int>(std::round(v))) + " Hz"; },
+              parseFreqUnitValue);
+    setupKnob(wetLpfKnob, "wet_lpf", "WET HIGH",
+              [](double v)
+              {
+                  if (v >= 1000.0)
+                      return juce::String(v / 1000.0, 1) + " kHz";
+                  return juce::String(static_cast<int>(std::round(v))) + " Hz";
+              },
+              parseFreqUnitValue);
+    setupKnob(wetMidKnob, "wet_mid", "WET 500Hz",
+              [](double v) { return juce::String(v, 1) + " dB"; },
+              parseStandardUnitValue);
+    setupKnob(erAmountKnob, "er_amount", "EARLY",
+              [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+    setupKnob(lrDelayKnob, "lr_delay", "L/R DLY",
+              [](double v) { return juce::String(v, 1) + " ms"; },
+              parseStandardUnitValue);
+
     // Listen to parameter changes for Shape Guide & Toggle labels
     for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
-                            "ir_select", "ir_reverse" })
+                            "ir_select", "ir_reverse",
+                            "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
+                            "er_amount", "freeze", "duck_mode", "lr_delay" })
     {
         audioProcessor.getAPVTS().addParameterListener(id, this);
     }
@@ -293,7 +341,9 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
                       &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
-                      &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider })
+                      &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
+                      &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
+                      &erAmountKnob.slider, &lrDelayKnob.slider })
     {
         sl->removeMouseListener(this);
     }
@@ -301,7 +351,9 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
-                            "ir_select", "ir_reverse" })
+                            "ir_select", "ir_reverse",
+                            "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
+                            "er_amount", "freeze", "duck_mode", "lr_delay" })
     {
         audioProcessor.getAPVTS().removeParameterListener(id, this);
     }
@@ -444,6 +496,15 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     const bool lofiOn = apvts.getRawParameterValue("lofi_enabled")->load() >= 0.5f;
     lofiButton.setButtonText(lofiOn ? "LO-FI: ON" : "LO-FI: OFF");
 
+    const bool freezeOn = apvts.getRawParameterValue("freeze")->load() >= 0.5f;
+    freezeButton.setButtonText(freezeOn ? "FREEZE: ON" : "FREEZE: OFF");
+
+    const bool decaySyncOn = apvts.getRawParameterValue("decay_sync")->load() >= 0.5f;
+    decaySyncButton.setButtonText(decaySyncOn ? "DECAY: SYNC ON" : "DECAY: SYNC OFF");
+
+    const bool bpmHostOn = apvts.getRawParameterValue("bpm_host")->load() >= 0.5f;
+    bpmHostButton.setButtonText(bpmHostOn ? "BPM: HOST" : "BPM: MANUAL");
+
     lastDecayVal    = apvts.getRawParameterValue("decay")->load();
     lastHoldVal     = apvts.getRawParameterValue("gate_hold")->load();
     lastHoldRateIdx = static_cast<int>(apvts.getRawParameterValue("gate_rate")->load());
@@ -496,7 +557,9 @@ void SDVerbAudioProcessorEditor::applyTheme()
     for (auto* lbl : { &sizeKnob.label, &decayKnob.label, &predelayKnob.label, &predelayRateKnob.label, &dampingKnob.label,
                        &modDepthKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &irSelectLabel,
                        &gateThreshKnob.label, &gateHoldKnob.label, &gateRateKnob.label, &gateRelKnob.label, &duckingKnob.label,
-                       &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label })
+                       &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label,
+                       &bpmManualKnob.label, &wetHpfKnob.label, &wetLpfKnob.label, &wetMidKnob.label,
+                       &erAmountKnob.label, &lrDelayKnob.label })
     {
         lbl->setColour(juce::Label::textColourId, pal.textMain);
     }
@@ -504,7 +567,9 @@ void SDVerbAudioProcessorEditor::applyTheme()
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
                       &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
-                      &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider })
+                      &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
+                      &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
+                      &erAmountKnob.slider, &lrDelayKnob.slider })
     {
         sl->setColour(juce::Slider::textBoxTextColourId, pal.textMain);
         sl->setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
@@ -520,6 +585,9 @@ void SDVerbAudioProcessorEditor::applyTheme()
     irSelectBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     irSelectBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
     irSelectBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    duckModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    duckModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    duckModeBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
     repaint();
 }
 
@@ -828,6 +896,16 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRect(ctrlX + colW - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
     g.fillRect(ctrlX + colW * 2.0f - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
 
+    // v1.3.0 bottom strip: divider line + "4. WET & SYNC" section label
+    {
+        const float stripH = 112.0f * scaleY;
+        const float stripY = static_cast<float>(getHeight()) - stripH - 6.0f * scaleY;
+        g.setColour(pal.textMain);
+        g.fillRect(sidebarW, stripY - 2.0f * scaleY, static_cast<float>(getWidth()) - sidebarW, 1.5f);
+        // (The strip controls are labelled individually; no section text
+        //  here, so it cannot overlap the bottom of column 1.)
+    }
+
     // 4. Y2K Solid-band Section Headers (height 18px scaled + white heavy text)
     const float bandH = 18.0f * scaleY;
     const float bandY = visH + 3.0f * scaleY;
@@ -878,11 +956,13 @@ void SDVerbAudioProcessorEditor::resized()
     lightDarkButton.setBounds(juce::roundToInt(12.0f * scaleX), btnY, btnW, btnH);
     colorThemeButton.setBounds(sidebarW - btnW - juce::roundToInt(12.0f * scaleX), btnY, btnW, btnH);
 
-    // Bottom-right 3 Columns with generous bottom margin (12px scaled)
+    // Bottom-right 3 Columns with generous bottom margin (12px scaled),
+    // shortened for the v1.3.0 bottom strip
+    const int stripH = juce::roundToInt(112.0f * scaleY);
     const int ctrlX = sidebarW;
     const int ctrlY = visH + juce::roundToInt(25.0f * scaleY);
     const int ctrlW = getWidth() - sidebarW;
-    const int ctrlH = getHeight() - ctrlY - juce::roundToInt(12.0f * scaleY);
+    const int ctrlH = getHeight() - ctrlY - stripH - juce::roundToInt(18.0f * scaleY);
     const int colW  = ctrlW / 3;
 
     auto placeKnob = [this, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
@@ -968,5 +1048,27 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(highCutKnob, row1);
         placeKnob(widthKnob,   col.removeFromLeft(halfW));
         placeKnob(mixKnob,     col);
+    }
+
+    // v1.3.0 bottom strip: buttons row + 6 knobs
+    {
+        const int stripY = getHeight() - stripH - juce::roundToInt(6.0f * scaleY);
+        auto strip = juce::Rectangle<int>(sidebarW, stripY, getWidth() - sidebarW, stripH)
+                         .reduced(juce::roundToInt(4.0f * scaleX), 0);
+        auto btnRow = strip.removeFromTop(juce::roundToInt(24.0f * scaleY));
+        const int quarterW = btnRow.getWidth() / 4;
+        freezeButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
+        decaySyncButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
+        bpmHostButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
+        duckModeBox.setBounds(btnRow.reduced(2, 0));
+        strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
+
+        const int knobW = strip.getWidth() / 6;
+        placeKnob(bpmManualKnob, strip.removeFromLeft(knobW));
+        placeKnob(wetHpfKnob,    strip.removeFromLeft(knobW));
+        placeKnob(wetLpfKnob,    strip.removeFromLeft(knobW));
+        placeKnob(wetMidKnob,    strip.removeFromLeft(knobW));
+        placeKnob(erAmountKnob,  strip.removeFromLeft(knobW));
+        placeKnob(lrDelayKnob,   strip);
     }
 }

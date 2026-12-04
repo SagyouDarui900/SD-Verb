@@ -17,6 +17,15 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
 - **Input Conditioning**
   - Linearly interpolated pre-delay (`0.0 - 100.0 ms`).
   - 2nd-order Butterworth high-pass (`20 - 1000 Hz`, Q = 0.7071) and low-pass (`1000 - 20000 Hz`, Q = 0.7071) input filters.
+## v1.3.0: Wet & Sync
+
+- **BPM Sync (expanded)**: Pre-Delay rates extended with `1/4`, `1/2`, `1/8D`, `1/4D` (existing rates are unchanged). **Manual BPM** (`20 - 300 BPM`) is used when **Use Host BPM** is off or the DAW gives no BPM. **Decay Sync** makes the decay time follow the tempo: `60 / BPM x 10 s` (e.g. `140 BPM -> 4.29 s`); the `5.0 s` cap halves the value at slow tempos (`60 BPM` would be `10 s`).
+- **Wet EQ**: HPF (`20 - 1000 Hz`), LPF (`1000 - 20000 Hz`), and a `500 Hz` peaking cut/boost (`-24 - +6 dB`) applied to the Wet signal only, so the Dry signal is never coloured. The `500 Hz` cut follows the wiki guideline of cutting the low/mid band out of the reverb tail.
+- **Early Reflections**: Four fixed taps (`5 / 11 / 19 / 29 ms`) mixed into the Wet signal (`0 - 100 %`). `0 %` is a true bypass.
+- **Freeze**: Holds the tail already in the reverb core by muting the core input and holding the feedback at a `30 s` decay. Engage it after playing a chord or phrase; enabling it on an empty core produces silence. Not applied to `CONV` (the IR tail cannot be held by the core).
+- **2-Stage Ducking**: In addition to the existing single-stage ducker, a second stage widens the tail further while ducking is active and applies a second, shallower duck on top.
+- **L/R Delay**: Delays only the right Wet channel by `0 - 40 ms` (about `20 ms` is the wiki guideline for a stereo offset / doubling). `0 ms` is a bypass. Applied after Width, so the Dry signal is never delayed.
+
 - **Shared Sidechain Gate & Ducking**
   - Peak envelope follower (Attack: `1.0 ms`, Release: `50.0 ms`) shared by both the gate and the ducker.
   - 3-state gate (`OPEN`, `HOLD`, `SHUT`) with `-3.0 dB` hysteresis and `1.5 ms` re-open smoothing.
@@ -26,7 +35,7 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
   - Delay buffers are pre-allocated up to `192 kHz` during `prepareToPlay()`. No dynamic memory allocation occurs on the audio thread.
   - Continuous parameters use `5.0 ms` smoothing and fractional delay lines use linear interpolation.
 - **User Interface**
-  - Aspect-ratio-locked resizable window (`720 x 470` default, scalable from `540 x 353` to `1440 x 940`).
+  - Aspect-ratio-locked resizable window (`720 x 560` default, scalable from `540 x 420` to `1440 x 1120`).
   - 4 color themes (`LIGHT` / `DARK` × `ORG` / `CYN`), saved with plugin state.
   - 160-point envelope scope (`8 ms` interval, `1.28 s` window), parameter-linked shape guide, and stereo width indicator.
   - Mode-specific controls appear only in their mode (Mod Depth in `MOD`, Shimmer Amount / Interval in `SHIMMER`, IR selector / file load / reverse in `CONV`).
@@ -63,7 +72,7 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
 | `decay` | Decay | `0.05 - 5.00 s` | `0.80 s` | RT60 decay time; in `CONV` mode it applies an exponential fade (RT60 = Decay) to the IR |
 | `pdly_sync` | Pre-Delay Sync | `OFF`, `ON` | `OFF` | Switches pre-delay between milliseconds and DAW tempo |
 | `predelay` | Pre-Delay | `0.0 - 100.0 ms` | `10.0 ms` | Delay before input reaches the reverb core (`Pre-Delay Sync` OFF) |
-| `pdly_rate` | Pre-Delay Rate | `1/64` .. `1/8` | `1/32` | Note value for pre-delay when `Pre-Delay Sync` is `ON` (clamped to `500 ms`) |
+| `pdly_rate` | Pre-Delay Rate | `1/64` .. `1/4D` | `1/32` | Note value for pre-delay when `Pre-Delay Sync` is `ON` (clamped to `500 ms`) |
 | `damping` | Damping | `0.0 - 100.0 %` | `40.0 %` | Feedback loop high-frequency damping (`20 kHz` to `1 kHz`) |
 | `in_hpf` | Low Cut | `20 - 1000 Hz` | `120 Hz` | Input 2nd-order Butterworth high-pass filter cutoff |
 | `in_lpf` | High Cut | `1000 - 20000 Hz` | `12000 Hz` | Input 2nd-order Butterworth low-pass filter cutoff |
@@ -82,6 +91,16 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
 | `shim_interval` | Shimmer Interval | `+12`, `+7`, `+19` | `+12` | `SHIMMER` mode only: pitch shift interval in the feedback path |
 | `ir_select` | Impulse Response | `Room`, `Plate`, `Hall`, `User File` | `Hall` | `CONV` mode only: which impulse response to use. `User File` uses the file loaded with `LOAD IR`; if no file is loaded it falls back to `Hall` |
 | `ir_reverse` | IR Reverse | `OFF`, `ON` | `OFF` | `CONV` mode only: reverses the IR before loading (reversed reverb swell) |
+| `bpm_manual` | Manual BPM | `20.0 - 300.0 BPM` | `120.0 BPM` | BPM used for tempo sync when `Use Host BPM` is off or the DAW gives no BPM |
+| `bpm_host` | Use Host BPM | `OFF`, `ON` | `ON` | Use the DAW playhead BPM when available, otherwise fall back to Manual BPM |
+| `decay_sync` | Decay Sync | `OFF`, `ON` | `OFF` | Decay follows the tempo: `60 / BPM x 10 s` (capped at `5.0 s`) |
+| `wet_hpf` | Wet Low Cut | `20 - 1000 Hz` | `20 Hz` | Wet-only high-pass filter cutoff |
+| `wet_lpf` | Wet High Cut | `1000 - 20000 Hz` | `20000 Hz` | Wet-only low-pass filter cutoff |
+| `wet_mid` | Wet Mid 500Hz | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only peaking EQ at `500 Hz` |
+| `er_amount` | Early Refl | `0.0 - 100.0 %` | `0.0 %` | Early reflections (`5 / 11 / 19 / 29 ms` taps) mixed into the Wet signal |
+| `freeze` | Freeze | `OFF`, `ON` | `OFF` | Hold the tail already in the core (FDN / Schroeder cores; ignored in `CONV`) |
+| `duck_mode` | Duck Mode | `Single`, `2-Stage` | `Single` | `2-Stage` adds a second duck and extra widening while ducking is active |
+| `lr_delay` | L/R Delay | `0.0 - 40.0 ms` | `0.0 ms` | Right Wet channel delay offset (stereo offset / doubling) |
 
 ---
 
@@ -114,6 +133,8 @@ Select presets from the top-right dropdown menu in the plugin window or from the
 | 12 | `Pad - Shimmer +12` | `SHIMMER` | Pads and ambient layers; octave-up shimmer (`70 %` amount) over a `2.20 s` tail |
 | 13 | `SE / Retro - Spring` | `SPRING` | Retro spring-tank character with `LO-FI` feedback |
 | 14 | `Hall - Convolution` | `CONV` | Built-in Hall IR (2.0 s) with `15 ms` pre-delay |
+| 15 | `Vocal - BPM Sync + Wet EQ` | `DENSE` | BPM-synced decay (`140 BPM`) and pre-delay (`1/16`), `500 Hz -6 dB` wet cut, `25 %` early reflections, 2-stage ducking, `20 ms` L/R delay |
+| 16 | `Pad - Wide Early Tail` | `DENSE` | Wide pad tail with `40 %` early reflections and `20 ms` L/R delay (engage Freeze live to hold it) |
 
 ---
 
@@ -122,6 +143,14 @@ Select presets from the top-right dropdown menu in the plugin window or from the
 - **Tight Ambience with Ducking (Vocals / Rhythmic Cuts)**
   - `Mode`: `DENSE`, `Size`: `35 %`, `Decay`: `0.60 s`, `Ducking`: `60 %`, `Mix`: `30 %`
   - Preserves dry transient clarity during rapid phrases while filling gaps between notes.
+## Usage Examples (v1.3.0)
+
+- **BPM-Synced Reverb (Vocals / Leads)**
+  - `Mode`: `DENSE`, `Decay Sync`: `ON`, `Manual BPM`: `140` (or Use Host BPM), `Pre-Delay Sync`: `ON`, `Pre-Delay Rate`: `1/16`, `Wet Mid 500Hz`: `-6 dB`, `Early Refl`: `25 %`, `Duck Mode`: `2-Stage`
+  - Decay (`4.29 s` at `140 BPM`) and pre-delay follow the song tempo, the `500 Hz` cut keeps the tail out of the vocal midrange, and the second ducking stage keeps the tail clear of the lead.
+- **Frozen Tail (Pads / Transitions)**
+  - Play a chord, then switch `Freeze`: `ON`. The tail already in the core is held at a `30 s` decay while new input is muted. Switch it off to release the tail.
+
 - **Tempo-Synced Gated Reverb (Percussion / Snare / Short Hits)**
   - `Mode`: `METAL`, `Size`: `50 %`, `Decay`: `1.50 s`, `Gate Active`: `ON`, `Gate Thresh`: `-24 dB`, `Hold Sync`: `ON`, `Hold Rate`: `1/16`, `Gate Rel`: `30 ms`
   - Cuts off the metallic tail precisely on the next sixteenth-note grid division.
@@ -131,7 +160,8 @@ Select presets from the top-right dropdown menu in the plugin window or from the
 - **Double-click knob**: Resets the parameter to its default value.
 - **`Shift + Double-click` / `Alt + Click` / Click value text**: Opens inline numeric input (accepts units such as `12k` or note values such as `1/16T`).
 - **Right-click knob**: Opens the DAW host parameter context menu.
-- **Top-right preset selector**: Switches between the 15 built-in presets and synchronizes with the host program list.
+  - Bottom strip (v1.3.0): Manual BPM, Wet Low / High Cut, Wet 500 Hz, Early Refl, L/R Delay knobs, plus Freeze, Decay Sync, BPM Host/Manual toggles and the Duck Mode selector.
+- **Top-right preset selector**: Switches between the 17 built-in presets and synchronizes with the host program list.
 - **Mode selector (column 1)**: Switches between the 7 reverb algorithms. The controls below it change with the mode: `MOD` shows Mod Depth, `SHIMMER` shows Shimmer Amount and Interval, `CONV` shows the IR selector, `LOAD IR` file button, and `REVERSE` toggle.
 
 ---
@@ -190,8 +220,10 @@ Copy `SD-Verb.vst3` to `C:\Program Files\Common Files\VST3\` to load it in a VST
     ├── PluginProcessor.cpp
     ├── PluginProcessor.h
     ├── dsp/
+    │   ├── FactoryPresets.h
     │   ├── FdnReverb.h
-    │   └── GateDucker.h
+    │   ├── GateDucker.h
+    │   └── RateTables.h
     └── ui/
         ├── RetroLookAndFeel.h
         └── VerbVisualizer.h

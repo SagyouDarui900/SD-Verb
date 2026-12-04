@@ -135,7 +135,8 @@ private:
     inline sdverb::GateDucker::ProcessResult processPostCore(
         float dryL, float dryR, float wetL, float wetR,
         bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
-        float width, float mix, bool isPlaying, float& outL, float& outR);
+        float width, float mix, bool isPlaying, float& outL, float& outR,
+        int duckMode = 0, float lrDelayMs = 0.0f);
 
     // Timer: rebuilds the convolution IR when a relevant parameter changed
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source).
@@ -171,6 +172,17 @@ private:
     std::atomic<float>* shimIntervalParam = nullptr;
     std::atomic<float>* irSelectParam    = nullptr;
     std::atomic<float>* irReverseParam   = nullptr;
+    // v1.3.0 parameters (appended; existing parameter order is unchanged)
+    std::atomic<float>* bpmManualParam   = nullptr;
+    std::atomic<float>* bpmHostParam     = nullptr;
+    std::atomic<float>* decaySyncParam   = nullptr;
+    std::atomic<float>* wetHpfParam      = nullptr;
+    std::atomic<float>* wetLpfParam      = nullptr;
+    std::atomic<float>* wetMidParam      = nullptr;
+    std::atomic<float>* erAmountParam    = nullptr;
+    std::atomic<float>* freezeParam      = nullptr;
+    std::atomic<float>* duckModeParam    = nullptr;
+    std::atomic<float>* lrDelayParam     = nullptr;
 
     // 5.0 ms SmoothedValues for continuous parameters
     juce::SmoothedValue<float> sizeSmooth;
@@ -187,10 +199,21 @@ private:
     juce::SmoothedValue<float> mixSmooth;
     juce::SmoothedValue<float> modDepthSmooth;
     juce::SmoothedValue<float> shimAmountSmooth;
+    juce::SmoothedValue<float> bpmManualSmooth;
+    juce::SmoothedValue<float> wetHpfSmooth;
+    juce::SmoothedValue<float> wetLpfSmooth;
+    juce::SmoothedValue<float> wetMidSmooth;
+    juce::SmoothedValue<float> erAmountSmooth;
+    juce::SmoothedValue<float> lrDelaySmooth;
 
     // DSP engines
     sdverb::FdnReverb reverbEngine;
     sdverb::GateDucker gateDucker;
+
+    // v1.3.0 wet-path DSP (shared by FDN/Schroeder and CONV via processPostCore)
+    sdverb::WetEq wetEq;
+    sdverb::EarlyReflections earlyRefl;
+    sdverb::WetDelayLR wetDelay;
 
     // Convolution engine (CONV mode, zero latency)
     juce::dsp::Convolution convolution;

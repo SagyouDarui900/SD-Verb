@@ -120,11 +120,22 @@ private:
     juce::TextButton lofiButton       { "LO-FI: OFF" };
     LabeledKnob lowCutKnob, highCutKnob, widthKnob, mixKnob;
 
+    // v1.3.0 bottom strip: WET & SYNC
+    juce::TextButton freezeButton    { "FREEZE: OFF" };
+    juce::TextButton decaySyncButton { "DECAY: SYNC OFF" };
+    juce::TextButton bpmHostButton   { "BPM: HOST" };
+    juce::ComboBox duckModeBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> duckModeAttachment;
+    LabeledKnob bpmManualKnob, wetHpfKnob, wetLpfKnob, wetMidKnob, erAmountKnob, lrDelayKnob;
+
     // Button attachments
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> gateActiveAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> holdSyncAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> pdlySyncAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> lofiAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> freezeAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> decaySyncAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bpmHostAttachment;
 
     // Cached Y2K honeycomb clusters & geometric vector decor
     juce::Path sidebarDecorStrokePath;

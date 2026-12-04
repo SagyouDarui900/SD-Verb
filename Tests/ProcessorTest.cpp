@@ -50,7 +50,7 @@ void testPresets()
 {
     SDVerbAudioProcessor proc;
     CHECK(proc.getNumPrograms() == sdverb::kNumFactoryPresets);
-    CHECK(sdverb::kNumFactoryPresets == 15);
+    CHECK(sdverb::kNumFactoryPresets == 17);
 
     // Each preset value must lie inside its parameter range
     for (int i = 0; i < sdverb::kNumFactoryPresets; ++i)
@@ -60,7 +60,7 @@ void testPresets()
         CHECK(p.size >= 10.0f && p.size <= 100.0f);
         CHECK(p.decay >= 0.05f && p.decay <= 5.0f);
         CHECK(p.predelay >= 0.0f && p.predelay <= 100.0f);
-        CHECK(p.pdlyRate >= 0 && p.pdlyRate <= 5);
+        CHECK(p.pdlyRate >= 0 && p.pdlyRate <= 9);
         CHECK(p.damping >= 0.0f && p.damping <= 100.0f);
         CHECK(p.inHpf >= 20.0f && p.inHpf <= 1000.0f);
         CHECK(p.inLpf >= 1000.0f && p.inLpf <= 20000.0f);
@@ -75,6 +75,13 @@ void testPresets()
         CHECK(p.shimAmount >= 0.0f && p.shimAmount <= 100.0f);
         CHECK(p.shimInterval >= 0 && p.shimInterval <= 2);
         CHECK(p.irSelect >= 0 && p.irSelect <= 3);
+        CHECK(p.bpmManual >= 20.0f && p.bpmManual <= 300.0f);
+        CHECK(p.wetHpf >= 20.0f && p.wetHpf <= 1000.0f);
+        CHECK(p.wetLpf >= 1000.0f && p.wetLpf <= 20000.0f);
+        CHECK(p.wetMid >= -24.0f && p.wetMid <= 6.0f);
+        CHECK(p.erAmount >= 0.0f && p.erAmount <= 100.0f);
+        CHECK(p.duckMode >= 0 && p.duckMode <= 1);
+        CHECK(p.lrDelay >= 0.0f && p.lrDelay <= 40.0f);
     }
 
     // One factory preset per mode (DENSE 0, METAL 1, PLATE 2, MOD 3, SHIMMER 4, SPRING 5, CONV 6)
@@ -118,9 +125,19 @@ void testPresets()
         checkNear(getPlain(proc, "shim_interval"), static_cast<float>(p.shimInterval), 0.5f, "shim_interval");
         checkNear(getPlain(proc, "ir_select"), static_cast<float>(p.irSelect), 0.5f, "ir_select");
         checkNear(getPlain(proc, "ir_reverse"), p.irReverse ? 1.0f : 0.0f, 0.5f, "ir_reverse");
+        checkNear(getPlain(proc, "bpm_manual"), p.bpmManual, 0.02f, "bpm_manual");
+        checkNear(getPlain(proc, "bpm_host"), p.bpmHost ? 1.0f : 0.0f, 0.5f, "bpm_host");
+        checkNear(getPlain(proc, "decay_sync"), p.decaySync ? 1.0f : 0.0f, 0.5f, "decay_sync");
+        checkNear(getPlain(proc, "wet_hpf"), p.wetHpf, 0.02f, "wet_hpf");
+        checkNear(getPlain(proc, "wet_lpf"), p.wetLpf, 0.02f, "wet_lpf");
+        checkNear(getPlain(proc, "wet_mid"), p.wetMid, 0.02f, "wet_mid");
+        checkNear(getPlain(proc, "er_amount"), p.erAmount, 0.02f, "er_amount");
+        checkNear(getPlain(proc, "freeze"), p.freeze ? 1.0f : 0.0f, 0.5f, "freeze");
+        checkNear(getPlain(proc, "duck_mode"), static_cast<float>(p.duckMode), 0.5f, "duck_mode");
+        checkNear(getPlain(proc, "lr_delay"), p.lrDelay, 0.02f, "lr_delay");
     }
 
-    std::cout << "  [OK] 15 factory presets: values in range and applied correctly\n";
+    std::cout << "  [OK] 17 factory presets: values in range and applied correctly\n";
 }
 
 // Sum of |L - R| over a 2 s L-only impulse response at the given Width.
@@ -469,6 +486,226 @@ void testEditor()
     std::cout << "  [OK] editor instantiates and survives all 7 modes\n";
 }
 
+// Run a 1 s L-only impulse through the processor with the given extra
+// parameter overrides and return the output energy in the 0.5-1.0 s window.
+double runImpulseTailEnergy(const std::vector<std::pair<const char*, float>>& overrides,
+                            float mixPct = 100.0f)
+{
+    SDVerbAudioProcessor proc;
+    setParam(proc, "algo", 0.0f);
+    setParam(proc, "mix", mixPct);
+    setParam(proc, "gate_enabled", 0.0f);
+    setParam(proc, "duck_amount", 0.0f);
+    setParam(proc, "decay", 0.8f);
+    setParam(proc, "size", 50.0f);
+    setParam(proc, "damping", 0.0f);
+    setParam(proc, "lofi_enabled", 0.0f);
+    setParam(proc, "predelay", 0.0f);
+    setParam(proc, "pdly_sync", 0.0f);
+    setParam(proc, "width", 100.0f);
+    for (const auto& [id, v] : overrides)
+        setParam(proc, id, v);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double energy = 0.0;
+    const int total = static_cast<int>(1.0 * kSampleRate);
+    for (int s0 = 0; s0 < total; s0 += 512)
+    {
+        buf.clear();
+        if (s0 == 0)
+            buf.setSample(0, 0, 1.0f);
+        proc.processBlock(buf, midi);
+        for (int n = 0; n < buf.getNumSamples(); ++n)
+        {
+            const int idx = s0 + n;
+            if (idx < static_cast<int>(0.5 * kSampleRate))
+                continue;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float v = buf.getSample(ch, n);
+                CHECK(std::isfinite(v));
+                energy += static_cast<double>(v) * v;
+            }
+        }
+    }
+    return energy;
+}
+
+void testV130Integration()
+{
+    // All new parameters set at once: finite output, non-zero tail
+    {
+        const double e = runImpulseTailEnergy({
+            { "bpm_manual", 140.0f }, { "bpm_host", 0.0f }, { "decay_sync", 1.0f },
+            { "wet_hpf", 200.0f }, { "wet_lpf", 8000.0f }, { "wet_mid", -6.0f },
+            { "er_amount", 50.0f }, { "freeze", 0.0f }, { "duck_mode", 1.0f },
+            { "lr_delay", 20.0f }, { "duck_amount", 50.0f },
+        });
+        std::cout << "  v1.3.0 all-params tail energy=" << e << "\n";
+        CHECK(e > 1.0e-6);
+    }
+
+    // Freeze sustains the tail: feed the impulse with Freeze off, then
+    // switch Freeze on at 0.1 s (Freeze mutes the core input and holds the
+    // feedback at a 30 s decay, so the tail already in the lines sustains).
+    // The 0.5-1.0 s tail energy must be far larger than with Freeze off.
+    {
+        auto freezeRun = [](bool useFreeze)
+        {
+            SDVerbAudioProcessor proc;
+            setParam(proc, "algo", 0.0f);
+            setParam(proc, "mix", 100.0f);
+            setParam(proc, "gate_enabled", 0.0f);
+            setParam(proc, "duck_amount", 0.0f);
+            setParam(proc, "decay", 0.8f);
+            setParam(proc, "size", 50.0f);
+            setParam(proc, "damping", 0.0f);
+            setParam(proc, "lofi_enabled", 0.0f);
+            setParam(proc, "predelay", 0.0f);
+            setParam(proc, "freeze", 0.0f);
+            proc.prepareToPlay(kSampleRate, 512);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double energy = 0.0;
+            const int total = static_cast<int>(1.0 * kSampleRate);
+            for (int s0 = 0; s0 < total; s0 += 512)
+            {
+                buf.clear();
+                if (s0 == 0)
+                    buf.setSample(0, 0, 1.0f);
+                if (useFreeze && s0 >= static_cast<int>(0.1 * kSampleRate)
+                    && s0 < static_cast<int>(0.1 * kSampleRate) + 512)
+                    setParam(proc, "freeze", 1.0f);
+                proc.processBlock(buf, midi);
+                for (int n = 0; n < buf.getNumSamples(); ++n)
+                {
+                    const int idx = s0 + n;
+                    if (idx < static_cast<int>(0.5 * kSampleRate))
+                        continue;
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const float v = buf.getSample(ch, n);
+                        CHECK(std::isfinite(v));
+                        energy += static_cast<double>(v) * v;
+                    }
+                }
+            }
+            return energy;
+        };
+        const double frozen = freezeRun(true);
+        const double normal = freezeRun(false);
+        std::cout << "  freeze tail energy: on=" << frozen << " off=" << normal << "\n";
+        CHECK(frozen > 10.0 * normal);
+    }
+
+    // Decay Sync at manual 140 BPM (host BPM off): tail follows 4.29 s,
+    // so it must exceed the 0.8 s decay tail
+    {
+        const double synced = runImpulseTailEnergy({
+            { "decay_sync", 1.0f }, { "bpm_host", 0.0f }, { "bpm_manual", 140.0f },
+        });
+        const double normal = runImpulseTailEnergy({ { "decay_sync", 0.0f } });
+        std::cout << "  decay sync tail energy: synced=" << synced << " normal=" << normal << "\n";
+        CHECK(synced > 2.0 * normal);
+    }
+
+    // Early reflections add energy right after the impulse (0-50 ms window)
+    {
+        auto earlyEnergy = [](float erAmt)
+        {
+            SDVerbAudioProcessor proc;
+            setParam(proc, "algo", 0.0f);
+            setParam(proc, "mix", 100.0f);
+            setParam(proc, "gate_enabled", 0.0f);
+            setParam(proc, "duck_amount", 0.0f);
+            setParam(proc, "decay", 0.8f);
+            setParam(proc, "size", 50.0f);
+            setParam(proc, "damping", 0.0f);
+            setParam(proc, "lofi_enabled", 0.0f);
+            setParam(proc, "predelay", 0.0f);
+            setParam(proc, "er_amount", erAmt);
+            proc.prepareToPlay(kSampleRate, 512);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double energy = 0.0;
+            for (int s0 = 0; s0 < static_cast<int>(0.05 * kSampleRate); s0 += 512)
+            {
+                buf.clear();
+                if (s0 == 0)
+                    buf.setSample(0, 0, 1.0f);
+                proc.processBlock(buf, midi);
+                for (int n = 0; n < buf.getNumSamples(); ++n)
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const float v = buf.getSample(ch, n);
+                        CHECK(std::isfinite(v));
+                        energy += static_cast<double>(v) * v;
+                    }
+            }
+            return energy;
+        };
+        const double withEr = earlyEnergy(100.0f);
+        const double withoutEr = earlyEnergy(0.0f);
+        std::cout << "  early refl energy: 100%=" << withEr << " 0%=" << withoutEr << "\n";
+        CHECK(withEr > withoutEr);
+    }
+
+    // 2-Stage ducking ducks more than Single at Width 0% (width boost
+    // cannot inflate the result there): feed a loud constant dry signal
+    // and compare the wet output energy over 0.5 s
+    {
+        auto duckEnergy = [](float duckMode)
+        {
+            SDVerbAudioProcessor proc;
+            setParam(proc, "algo", 0.0f);
+            setParam(proc, "mix", 100.0f);
+            setParam(proc, "gate_enabled", 0.0f);
+            setParam(proc, "duck_amount", 100.0f);
+            setParam(proc, "duck_mode", duckMode);
+            setParam(proc, "decay", 1.0f);
+            setParam(proc, "size", 50.0f);
+            setParam(proc, "damping", 0.0f);
+            setParam(proc, "lofi_enabled", 0.0f);
+            setParam(proc, "predelay", 0.0f);
+            setParam(proc, "width", 0.0f);
+            proc.prepareToPlay(kSampleRate, 512);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double energy = 0.0;
+            const int total = static_cast<int>(0.5 * kSampleRate);
+            for (int s0 = 0; s0 < total; s0 += 512)
+            {
+                buf.clear();
+                // Loud constant dry input keeps the ducker engaged
+                for (int n = 0; n < 512; ++n)
+                {
+                    buf.setSample(0, n, 0.8f);
+                    buf.setSample(1, n, 0.8f);
+                }
+                if (s0 == 0)
+                    buf.setSample(0, 0, 1.0f);
+                proc.processBlock(buf, midi);
+                for (int n = 0; n < buf.getNumSamples(); ++n)
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const float v = buf.getSample(ch, n);
+                        CHECK(std::isfinite(v));
+                        energy += static_cast<double>(v) * v;
+                    }
+            }
+            return energy;
+        };
+        const double single = duckEnergy(0.0f);
+        const double twoStage = duckEnergy(1.0f);
+        std::cout << "  duck energy: Single=" << single << " 2-Stage=" << twoStage << "\n";
+        CHECK(twoStage < single);
+    }
+
+    std::cout << "  [OK] v1.3.0: all new params, Freeze, Decay Sync, Early Refl, 2-Stage Duck\n";
+}
+
 void testUserIrFile()
 {
     // Write a small test IR WAV (0.5 s decaying noise) to the temp directory
@@ -584,6 +821,7 @@ int main()
     testConvolution();
     testEditor();
     testUserIrFile();
+    testV130Integration();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;
