@@ -47,6 +47,19 @@ void checkNear(float actual, float expected, float tol, const char* what)
     }
 }
 
+// Counts host notifications for one parameter index (v1.3.2 L4 test)
+struct ParamChangeCounter : juce::AudioProcessorListener
+{
+    int watchedIndex = -1;
+    int count = 0;
+    void audioProcessorParameterChanged(juce::AudioProcessor*, int index, float) override
+    {
+        if (index == watchedIndex)
+            ++count;
+    }
+    void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+};
+
 void testPresets()
 {
     SDVerbAudioProcessor proc;
@@ -1001,6 +1014,97 @@ void testV131Performance()
 
     std::cout << "  [OK] v1.3.1: Freeze exhaustion, user IR 2 s cap, processor timing\n";
 }
+
+void testV132Fixes()
+{
+    // M1: Manual BPM takes effect in the very next block after the knob
+    // moves (was ~240 blocks / ~2.6 s at 512 samples in the FDN path)
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "bpm_host", 0.0f);
+        setParam(proc, "bpm_manual", 120.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        buf.clear();
+        proc.processBlock(buf, midi);
+        checkNear(static_cast<float>(proc.getLastKnownBpm()), 120.0f, 0.5f, "manual BPM 120 after prepare");
+
+        setParam(proc, "bpm_manual", 60.0f);
+        buf.clear();
+        proc.processBlock(buf, midi);
+        std::cout << "  manual BPM after one block at 60 BPM: " << proc.getLastKnownBpm() << "\n";
+        checkNear(static_cast<float>(proc.getLastKnownBpm()), 60.0f, 0.5f, "M1: manual BPM 60 in next block");
+    }
+
+    // L1: synced pre-delay tail at 60 BPM, 1/2 note = 2000 ms
+    // (was clamped to 500 ms, tail would have been 1.4 s)
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "decay", 0.8f);
+        setParam(proc, "pdly_sync", 1.0f);
+        setParam(proc, "pdly_rate", 7.0f); // 1/2
+        setParam(proc, "bpm_host", 0.0f);
+        setParam(proc, "bpm_manual", 60.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        buf.clear();
+        proc.processBlock(buf, midi); // updates lastBpmAtomic to 60
+        std::cout << "  tail at 60 BPM 1/2: " << proc.getTailLengthSeconds() << " s\n";
+        checkNear(static_cast<float>(proc.getTailLengthSeconds()), 2.9f, 0.02f,
+                  "L1: tail = 0.8 decay + 2.0 pre-delay + 0.1");
+    }
+
+    // L4: loadUserIrFile must not notify the host on the restore path
+    // (notifyHost=false), but must notify on the user-action path
+    {
+        juce::File irFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getChildFile("sdverb_test_ir_v132.wav");
+        {
+            juce::AudioBuffer<float> data(2, 22050);
+            for (int n = 0; n < 22050; ++n)
+            {
+                const float env = std::pow(10.0f, -3.0f * static_cast<float>(n) / 22050.0f);
+                const float noise = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX) * 2.0f - 1.0f;
+                data.setSample(0, n, noise * env * 0.5f);
+                data.setSample(1, n, noise * env * 0.5f);
+            }
+            juce::WavAudioFormat wavFormat;
+            std::unique_ptr<juce::FileOutputStream> outStream(irFile.createOutputStream());
+            CHECK(outStream != nullptr);
+            std::unique_ptr<juce::AudioFormatWriter> writer(
+                wavFormat.createWriterFor(outStream.release(), 44100.0, 2, 16, {}, 0));
+            CHECK(writer != nullptr);
+            CHECK(writer->writeFromAudioSampleBuffer(data, 0, data.getNumSamples()));
+        }
+
+        SDVerbAudioProcessor proc;
+        ParamChangeCounter counter;
+        counter.watchedIndex = proc.getAPVTS().getParameter("ir_select")->getParameterIndex();
+        proc.addListener(&counter);
+
+        // Restore path: no host notification for ir_select
+        setParam(proc, "ir_select", 0.0f);
+        counter.count = 0;
+        CHECK(proc.loadUserIrFile(irFile, false));
+        checkNear(getPlain(proc, "ir_select"), 3.0f, 0.5f, "restore path selects User File");
+        CHECK(counter.count == 0);
+
+        // User-action path: the host is notified
+        setParam(proc, "ir_select", 0.0f);
+        counter.count = 0;
+        CHECK(proc.loadUserIrFile(irFile));
+        checkNear(getPlain(proc, "ir_select"), 3.0f, 0.5f, "user path selects User File");
+        CHECK(counter.count >= 1);
+
+        proc.removeListener(&counter);
+        irFile.deleteFile();
+        std::cout << "  [OK] L4: restore path silent, user path notifies host\n";
+    }
+
+    std::cout << "  [OK] v1.3.2: M1 immediate Manual BPM, L1 2000 ms pre-delay cap, L4 silent restore\n";
+}
 } // namespace
 
 int main()
@@ -1017,6 +1121,7 @@ int main()
     testUserIrFile();
     testV130Integration();
     testV131Performance();
+    testV132Fixes();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;

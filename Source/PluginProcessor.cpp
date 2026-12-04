@@ -254,7 +254,6 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     mixSmooth.reset(safeSr, smoothTimeSec);
     modDepthSmooth.reset(safeSr, smoothTimeSec);
     shimAmountSmooth.reset(safeSr, smoothTimeSec);
-    bpmManualSmooth.reset(safeSr, smoothTimeSec);
     wetHpfSmooth.reset(safeSr, smoothTimeSec);
     wetLpfSmooth.reset(safeSr, smoothTimeSec);
     wetMidSmooth.reset(safeSr, smoothTimeSec);
@@ -275,7 +274,6 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     mixSmooth.setCurrentAndTargetValue(mixParam->load());
     modDepthSmooth.setCurrentAndTargetValue(modDepthParam->load());
     shimAmountSmooth.setCurrentAndTargetValue(shimAmountParam->load());
-    bpmManualSmooth.setCurrentAndTargetValue(bpmManualParam->load());
     wetHpfSmooth.setCurrentAndTargetValue(wetHpfParam->load());
     wetLpfSmooth.setCurrentAndTargetValue(wetLpfParam->load());
     wetMidSmooth.setCurrentAndTargetValue(wetMidParam->load());
@@ -470,7 +468,6 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     mixSmooth.setTargetValue(mixParam->load());
     modDepthSmooth.setTargetValue(modDepthParam->load());
     shimAmountSmooth.setTargetValue(shimAmountParam->load());
-    bpmManualSmooth.setTargetValue(bpmManualParam->load());
     wetHpfSmooth.setTargetValue(wetHpfParam->load());
     wetLpfSmooth.setTargetValue(wetLpfParam->load());
     wetMidSmooth.setTargetValue(wetMidParam->load());
@@ -505,7 +502,11 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             isPlaying = pos->getIsPlaying();
         }
     }
-    const double manualBpm = static_cast<double>(bpmManualSmooth.getNextValue());
+    // v1.3.2 (M1 fix): read Manual BPM straight from the parameter. The
+    // value only feeds block-constant sync values (pre-delay / decay /
+    // hold), so no per-sample smoothing is needed and a knob turn is
+    // reflected in the very next block instead of ~240 blocks later.
+    const double manualBpm = static_cast<double>(bpmManualParam->load());
     const double effBpm = (bpmHostOn && hostBpmValid) ? bpm : manualBpm;
     bpm = effBpm;
     lastBpmAtomic.store(bpm, std::memory_order_relaxed);
@@ -556,7 +557,6 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 decaySmooth.getNextValue();
                 modDepthSmooth.getNextValue();
                 shimAmountSmooth.getNextValue();
-                bpmManualSmooth.getNextValue();
 
                 reverbEngine.updateFilters(curHpf, curLpf);
                 float filtL = 0.0f, filtR = 0.0f;
@@ -761,7 +761,8 @@ double SDVerbAudioProcessor::getTailLengthSeconds() const
         const double bpm = lastBpmAtomic.load(std::memory_order_relaxed);
         const double safeBpm = (bpm > 0.0) ? bpm : 120.0;
         const float beats = getPreDelayRateBeats(static_cast<int>(pdlyRateParam->load()));
-        // Same formula as processBlock: beats -> ms, clamped to 500 ms
+        // Same formula as processBlock: beats -> ms, clamped to
+        // FdnReverb::kMaxPreDelayMs (2000 ms since v1.3.2)
         pre = std::clamp(static_cast<float>((60.0 / safeBpm) * static_cast<double>(beats) * 1000.0),
                          0.0f, sdverb::FdnReverb::kMaxPreDelayMs) * 0.001f;
     }
@@ -884,13 +885,15 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             const juce::File irFile(savedIrPath);
             if (irFile.existsAsFile())
             {
-                loadUserIrFile(irFile);
+                // v1.3.2 (L4 fix): restore path must not notify the host
+                loadUserIrFile(irFile, false);
             }
             else
             {
                 userIrPath.clear();
+                // v1.3.2 (L4 fix): setValue (no host notification) on restore
                 if (auto* param = apvts.getParameter("ir_select"))
-                    param->setValueNotifyingHost(param->convertTo0to1(2.0f)); // Hall
+                    param->setValue(param->convertTo0to1(2.0f)); // Hall
             }
         }
         convIrLoaded = false; // force a rebuild on the next timer tick
@@ -1052,7 +1055,7 @@ juce::AudioBuffer<float> SDVerbAudioProcessor::generateBuiltInIr(int index, doub
     return ir;
 }
 
-bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file)
+bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file, bool notifyHost)
 {
     if (!file.existsAsFile())
         return false;
@@ -1080,9 +1083,16 @@ bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file)
     userIrPath = file.getFullPathName();
     irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
 
-    // Select "User File" so the editor and the timer pick the new IR up
+    // Select "User File" so the editor and the timer pick the new IR up.
+    // v1.3.2 (L4 fix): on the restore path this must not notify the host.
     if (auto* param = apvts.getParameter("ir_select"))
-        param->setValueNotifyingHost(param->convertTo0to1(3.0f));
+    {
+        const float norm = param->convertTo0to1(3.0f);
+        if (notifyHost)
+            param->setValueNotifyingHost(norm);
+        else
+            param->setValue(norm);
+    }
 
     return true;
 }

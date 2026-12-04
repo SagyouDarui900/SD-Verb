@@ -41,6 +41,17 @@ No new features and no sound change: every item below only skips work that canno
 
 Measured on Linux (5 s @ 48 kHz, best of 5): DENSE `-15 %`, MOD `-22 %`, SPRING `-17 %`, METAL `-7 %`, silence `-85 %`. One honest regression: GateDucker with Duck at 50% is ~5% slower (the fast-path check on a `log10`-dominated loop).
 
+## v1.3.2: REAPER Compatibility Fixes
+
+Found by a REAPER compatibility check (pluginval all-pass, VST3 validation clean). No new features; no sound change except the two noted ranges.
+
+- **M1 — Manual BPM now applies in the next block**: the Manual BPM value was run through a 5 ms `SmoothedValue` that was only advanced once per block in the FDN path, so a knob turn took ~240 blocks (~2.6 s at 512 samples) to reach Decay Sync / Pre-Delay Sync / Hold Sync. The smoother is removed; the raw parameter value is read directly in `processBlock` (the value only feeds block-constant sync values, so no per-sample smoothing is needed). Host BPM is unaffected.
+- **L1 — Synced pre-delay cap raised from 500 ms to 2000 ms**: `120 BPM 1/4` is exactly 500 ms, so `60 BPM 1/4` (1000 ms) and `1/2` (2000 ms) were clipped to 500 ms and did not match the displayed note value. The cap is now 2000 ms, covering every note value down to 60 BPM and 1/4 notes down to 30 BPM. Cost: the pre-delay buffers grow to ~384k samples (~1.5 MB) per channel at 192 kHz, allocated once in `prepareToPlay()`. `20 BPM 1/2` (6000 ms) is still clamped.
+- **L4 — State restore no longer notifies the host**: loading a user IR during `setStateInformation` (and the missing-file fallback to Hall) used `setValueNotifyingHost` on `ir_select`, which could record an unintended automation point in REAPER when a project is opened with automation write enabled. Restore now uses plain `setValue`; loading an IR from the editor still notifies the host.
+- **L5 — Knob label fixed**: the Pre-Delay Rate knob was labelled `PRE-DLY`, the same as the Pre-Delay (ms) knob. It is now `PD-RATE`. The parameter names were already distinct, so REAPER's parameter list was unaffected.
+
+Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo output is required by design), **L3** (CONV IR rebuilds are timer-driven, so offline bounces faster than real time can lag IR changes — a consequence of building IRs off the audio thread), **L6** (preset changes notify the host for all 34 parameters — standard JUCE behaviour).
+
 - **Shared Sidechain Gate & Ducking**
   - Peak envelope follower (Attack: `1.0 ms`, Release: `50.0 ms`) shared by both the gate and the ducker.
   - 3-state gate (`OPEN`, `HOLD`, `SHUT`) with `-3.0 dB` hysteresis and `1.5 ms` re-open smoothing.
@@ -87,7 +98,7 @@ Measured on Linux (5 s @ 48 kHz, best of 5): DENSE `-15 %`, MOD `-22 %`, SPRING 
 | `decay` | Decay | `0.05 - 5.00 s` | `0.80 s` | RT60 decay time; in `CONV` mode it applies an exponential fade (RT60 = Decay) to the IR |
 | `pdly_sync` | Pre-Delay Sync | `OFF`, `ON` | `OFF` | Switches pre-delay between milliseconds and DAW tempo |
 | `predelay` | Pre-Delay | `0.0 - 100.0 ms` | `10.0 ms` | Delay before input reaches the reverb core (`Pre-Delay Sync` OFF) |
-| `pdly_rate` | Pre-Delay Rate | `1/64` .. `1/4D` | `1/32` | Note value for pre-delay when `Pre-Delay Sync` is `ON` (clamped to `500 ms`) |
+| `pdly_rate` | Pre-Delay Rate | `1/64` .. `1/4D` | `1/32` | Note value for pre-delay when `Pre-Delay Sync` is `ON` (clamped to `2000 ms` since v1.3.2) |
 | `damping` | Damping | `0.0 - 100.0 %` | `40.0 %` | Feedback loop high-frequency damping (`20 kHz` to `1 kHz`) |
 | `in_hpf` | Low Cut | `20 - 1000 Hz` | `120 Hz` | Input 2nd-order Butterworth high-pass filter cutoff |
 | `in_lpf` | High Cut | `1000 - 20000 Hz` | `12000 Hz` | Input 2nd-order Butterworth low-pass filter cutoff |

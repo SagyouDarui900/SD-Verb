@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDVerb VERSION 1.3.1)
+project(SDVerb VERSION 1.3.2)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,6 +86,7 @@ sdverb_add_dsp_test(FdnReverbTest  Tests/FdnReverbTest.cpp)
 sdverb_add_dsp_test(GateDuckerTest Tests/GateDuckerTest.cpp)
 sdverb_add_dsp_test(V130FeaturesTest Tests/V130FeaturesTest.cpp)
 sdverb_add_dsp_test(V131PerfTest Tests/V131PerfTest.cpp)
+sdverb_add_dsp_test(V132FixesTest Tests/V132FixesTest.cpp)
 
 # ------------------------------------------------------------------------------
 # Processor Test (full SDVerbAudioProcessor end-to-end verification)

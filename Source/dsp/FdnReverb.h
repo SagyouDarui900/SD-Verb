@@ -477,7 +477,14 @@ public:
 
     static constexpr double kMaxSupportedSampleRate = 192000.0;
     static constexpr double kBaseSampleRate = 44100.0;
-    static constexpr float kMaxPreDelayMs = 500.0f;
+    // v1.3.2 (L1 fix): was 500 ms, which clipped slow-BPM sync pre-delays
+    // (120 BPM 1/4 = 500 ms exactly; 60 BPM 1/4 = 1000 ms, 1/2 = 2000 ms).
+    // 2000 ms covers every note value down to 60 BPM and 1/4 notes down to
+    // 30 BPM. The cost is the pre-delay buffers: 2000 ms at 192 kHz is
+    // ~384k samples (~1.5 MB) per channel, allocated once in prepare().
+    // 20 BPM 1/2 notes (6000 ms) are still clamped; that is an extreme
+    // corner and the clamp is documented in the README.
+    static constexpr float kMaxPreDelayMs = 2000.0f;
 
     // 44.1 kHz base prime delay lengths for DENSE / MOD / SHIMMER (8ch FDN)
     static constexpr std::array<int, 8> kDenseBaseDelays = {
@@ -539,7 +546,7 @@ public:
         // v1.3.1: build the sine lookup table here (not on the audio thread)
         (void)sinLfo(0.0f);
 
-        // Pre-allocate buffers to accommodate up to 192 kHz & Size = 100% & Pre-Delay = 100 ms
+        // Pre-allocate buffers to accommodate up to 192 kHz & Size = 100% & Pre-Delay = kMaxPreDelayMs
         const double maxRatio = std::max(sampleRate, kMaxSupportedSampleRate) / kBaseSampleRate;
         const int maxPreDelaySamples = static_cast<int>(std::ceil(kMaxPreDelayMs * 0.001 * std::max(sampleRate, kMaxSupportedSampleRate))) + 16;
 

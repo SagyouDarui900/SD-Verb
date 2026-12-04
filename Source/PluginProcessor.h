@@ -105,7 +105,10 @@ public:
     // On success the IR source is stored, ir_select is set to "User File",
     // and the convolution IR is rebuilt (via the timer). Returns false if the
     // file could not be read; the previous IR is kept in that case.
-    bool loadUserIrFile(const juce::File& file);
+    // notifyHost=false during state restore (v1.3.2 L4 fix): changing
+    // ir_select must not notify the host while a project is loading, or
+    // REAPER may record the change as automation.
+    bool loadUserIrFile(const juce::File& file, bool notifyHost = true);
     bool hasUserIr() const noexcept { return irSourceBuffer.getNumSamples() > 0; }
     juce::String getUserIrPath() const noexcept { return userIrPath; }
     // Display name for the current IR ("Room 0.8s", "Hall 2.0s", or the file name)
@@ -211,7 +214,12 @@ private:
     juce::SmoothedValue<float> mixSmooth;
     juce::SmoothedValue<float> modDepthSmooth;
     juce::SmoothedValue<float> shimAmountSmooth;
-    juce::SmoothedValue<float> bpmManualSmooth;
+    // v1.3.2 (M1 fix): the Manual BPM smoother is gone. BPM is only used to
+    // derive block-constant sync values (pre-delay / decay / hold), so the
+    // raw parameter value is read directly in processBlock instead of being
+    // advanced one sample per block through a 5 ms SmoothedValue, which
+    // made manual BPM changes take ~240 blocks (~2.6 s at 512 samples)
+    // to reach the FDN path.
     juce::SmoothedValue<float> wetHpfSmooth;
     juce::SmoothedValue<float> wetLpfSmooth;
     juce::SmoothedValue<float> wetMidSmooth;

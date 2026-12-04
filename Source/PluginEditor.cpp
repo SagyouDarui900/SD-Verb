@@ -114,7 +114,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     setupKnob(predelayKnob, "predelay", "PRE-DLY",
               [](double v) { return juce::String(v, 1) + " ms"; },
               parseStandardUnitValue);
-    setupKnob(predelayRateKnob, "pdly_rate", "PRE-DLY",
+    setupKnob(predelayRateKnob, "pdly_rate", "PD-RATE",
               [](double v)
               {
                   static const char* kPdlyRates[10] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/8D", "1/4D" };
@@ -530,7 +530,8 @@ void SDVerbAudioProcessorEditor::updateVisualizerShape()
     if (pdlySyncOn)
     {
         const int rateIdx = static_cast<int>(apvts.getRawParameterValue("pdly_rate")->load());
-        predelay = juce::jlimit(0.0f, 500.0f, static_cast<float>((60.0 / bpm) * sdverb::getPreDelayRateBeats(rateIdx) * 1000.0));
+        // v1.3.2 (L1 fix): same cap as the DSP (FdnReverb::kMaxPreDelayMs)
+        predelay = juce::jlimit(0.0f, 2000.0f, static_cast<float>((60.0 / bpm) * sdverb::getPreDelayRateBeats(rateIdx) * 1000.0));
     }
 
     if (syncOn)
