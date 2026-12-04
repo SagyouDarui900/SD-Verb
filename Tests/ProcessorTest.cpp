@@ -1,5 +1,6 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -807,6 +808,199 @@ void testUserIrFile()
     irFile.deleteFile();
     std::cout << "  [OK] user IR file load, state round-trip, missing-file fallback to Hall\n";
 }
+
+void testV131Performance()
+{
+    // v1.3.1 Freeze exhaustion: impulse, Freeze on at 0.1 s, then 60 s of
+    // silence. The frozen tail (30 s decay) falls below -90 dBFS after
+    // ~45 s, so the exhaustion flag must be set by 60 s and the last
+    // second must be silent. Turning Freeze off and feeding a new impulse
+    // must bring the tail back (the core is not left broken).
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", 0.0f);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        setParam(proc, "decay", 0.8f);
+        setParam(proc, "size", 50.0f);
+        setParam(proc, "damping", 0.0f);
+        setParam(proc, "lofi_enabled", 0.0f);
+        setParam(proc, "predelay", 0.0f);
+        setParam(proc, "freeze", 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double lastSecondEnergy = 0.0;
+        const int total = static_cast<int>(60.0 * kSampleRate);
+        for (int s0 = 0; s0 < total; s0 += 512)
+        {
+            buf.clear();
+            if (s0 == 0)
+                buf.setSample(0, 0, 1.0f);
+            if (s0 >= static_cast<int>(0.1 * kSampleRate)
+                && s0 < static_cast<int>(0.1 * kSampleRate) + 512)
+                setParam(proc, "freeze", 1.0f);
+            proc.processBlock(buf, midi);
+            if (s0 >= total - static_cast<int>(kSampleRate))
+            {
+                for (int n = 0; n < buf.getNumSamples(); ++n)
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const float v = buf.getSample(ch, n);
+                        CHECK(std::isfinite(v));
+                        lastSecondEnergy += static_cast<double>(v) * v;
+                    }
+            }
+        }
+        std::cout << "  freeze exhaustion: exhausted=" << proc.isFreezeTailExhausted()
+                  << " last-second energy=" << lastSecondEnergy << "\n";
+        CHECK(proc.isFreezeTailExhausted());
+        CHECK(lastSecondEnergy < 1.0e-10);
+
+        // Freeze off + a new impulse: the tail comes back
+        setParam(proc, "freeze", 0.0f);
+        double energy = 0.0;
+        for (int s0 = 0; s0 < static_cast<int>(kSampleRate); s0 += 512)
+        {
+            buf.clear();
+            if (s0 == 0)
+                buf.setSample(0, 0, 1.0f);
+            proc.processBlock(buf, midi);
+            for (int n = 0; n < buf.getNumSamples(); ++n)
+            {
+                const int idx = s0 + n;
+                if (idx < static_cast<int>(0.5 * kSampleRate))
+                    continue;
+                for (int ch = 0; ch < 2; ++ch)
+                    energy += static_cast<double>(buf.getSample(ch, n)) * buf.getSample(ch, n);
+            }
+        }
+        CHECK(energy > 1.0e-6);
+    }
+
+    // v1.3.1 user IR cap: a 4 s IR file must be truncated to ~2 s at load.
+    // Behavioural check: the convolved tail must end well before 4 s.
+    {
+        juce::File irFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getChildFile("sdverb_test_ir_4s.wav");
+        {
+            juce::AudioBuffer<float> data(2, 176400); // 4 s at 44.1 kHz
+            for (int n = 0; n < 176400; ++n)
+            {
+                const float env = std::pow(10.0f, -3.0f * static_cast<float>(n) / 176400.0f);
+                const float noise = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX) * 2.0f - 1.0f;
+                data.setSample(0, n, noise * env * 0.5f);
+                data.setSample(1, n, noise * env * 0.5f);
+            }
+            juce::WavAudioFormat wavFormat;
+            std::unique_ptr<juce::FileOutputStream> outStream(irFile.createOutputStream());
+            CHECK(outStream != nullptr);
+            std::unique_ptr<juce::AudioFormatWriter> writer(
+                wavFormat.createWriterFor(outStream.release(), 44100.0, 2, 16, {}, 0));
+            CHECK(writer != nullptr);
+            CHECK(writer->writeFromAudioSampleBuffer(data, 0, data.getNumSamples()));
+        }
+
+        SDVerbAudioProcessor proc;
+        CHECK(proc.loadUserIrFile(irFile));
+        setParam(proc, "algo", 6.0f);
+        setParam(proc, "size", 100.0f);
+        setParam(proc, "decay", 5.0f);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        setParam(proc, "predelay", 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        const int irSize = proc.getCurrentIrSizeSamples();
+        std::cout << "  user IR 4 s file: loaded IR size=" << irSize << " samples\n";
+        CHECK(irSize > 0);
+        CHECK(irSize < static_cast<int>(2.5 * kSampleRate));
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        int lastAbove80dB = -1;
+        const int total = static_cast<int>(4.0 * kSampleRate);
+        for (int s = 0; s < total; s += 512)
+        {
+            buf.clear();
+            if (s == 0)
+                buf.setSample(0, 0, 1.0f);
+            proc.processBlock(buf, midi);
+            for (int n = 0; n < buf.getNumSamples(); ++n)
+            {
+                const int idx = s + n;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float v = buf.getSample(ch, n);
+                    CHECK(std::isfinite(v));
+                    if (std::abs(v) > 1.0e-4f)
+                        lastAbove80dB = idx;
+                }
+            }
+        }
+        std::cout << "  user IR tail: last above -80 dB at " << lastAbove80dB << " samples\n";
+        CHECK(lastAbove80dB > 0);
+        CHECK(lastAbove80dB < static_cast<int>(2.5 * kSampleRate));
+        irFile.deleteFile();
+    }
+
+    // v1.3.1 processor timing (informational only: printed, not asserted,
+    // so CI load cannot flake the suite; the DSP test carries the timing
+    // assertions). 10 s of audio, defaults vs every v1.3.0 feature on.
+    {
+        auto runTimed = [](bool allFeaturesOn)
+        {
+            SDVerbAudioProcessor proc;
+            setParam(proc, "algo", 0.0f);
+            setParam(proc, "mix", 100.0f);
+            setParam(proc, "gate_enabled", 0.0f);
+            setParam(proc, "duck_amount", allFeaturesOn ? 50.0f : 0.0f);
+            setParam(proc, "decay", 0.8f);
+            setParam(proc, "size", 50.0f);
+            setParam(proc, "damping", 40.0f);
+            setParam(proc, "lofi_enabled", 0.0f);
+            setParam(proc, "predelay", 0.0f);
+            setParam(proc, "width", 100.0f);
+            if (allFeaturesOn)
+            {
+                setParam(proc, "mod_depth", 0.0f);
+                setParam(proc, "wet_hpf", 200.0f);
+                setParam(proc, "wet_lpf", 8000.0f);
+                setParam(proc, "wet_mid", -6.0f);
+                setParam(proc, "er_amount", 50.0f);
+                setParam(proc, "lr_delay", 20.0f);
+                setParam(proc, "duck_mode", 1.0f);
+            }
+            proc.prepareToPlay(kSampleRate, 512);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            for (int n = 0; n < 512; ++n)
+            {
+                buf.setSample(0, n, 0.3f * std::sin(6.283185307179586f * 440.0f * n / 44100.0f));
+                buf.setSample(1, n, 0.3f * std::sin(6.283185307179586f * 440.0f * n / 44100.0f));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const int total = static_cast<int>(10.0 * kSampleRate);
+            double sink = 0.0;
+            for (int s0 = 0; s0 < total; s0 += 512)
+            {
+                proc.processBlock(buf, midi);
+                sink += buf.getSample(0, 0) + buf.getSample(1, 0);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            volatile double keep = sink;
+            (void)keep;
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        const double defaultsMs = runTimed(false);
+        const double allOnMs = runTimed(true);
+        std::cout << "  processor 10 s: defaults=" << defaultsMs
+                  << " ms all-features-on=" << allOnMs << " ms\n";
+    }
+
+    std::cout << "  [OK] v1.3.1: Freeze exhaustion, user IR 2 s cap, processor timing\n";
+}
 } // namespace
 
 int main()
@@ -822,6 +1016,7 @@ int main()
     testEditor();
     testUserIrFile();
     testV130Integration();
+    testV131Performance();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;

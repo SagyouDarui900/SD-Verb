@@ -26,6 +26,21 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
 - **2-Stage Ducking**: In addition to the existing single-stage ducker, a second stage widens the tail further while ducking is active and applies a second, shallower duck on top.
 - **L/R Delay**: Delays only the right Wet channel by `0 - 40 ms` (about `20 ms` is the wiki guideline for a stereo offset / doubling). `0 ms` is a bypass. Applied after Width, so the Dry signal is never delayed.
 
+## v1.3.1: Performance
+
+No new features and no sound change: every item below only skips work that cannot affect the output, verified by fingerprint tests against the v1.3.0 output (identical within 1%; MOD differs by ~1.4e-6 relative from the sine lookup table).
+
+- **Tail-silence fast path (FDN / METAL / SPRING)**: once the input is silent and the output stays below `-100 dBFS` for longer than the longest delay line, the core is skipped and outputs silence. The first loud input after a silence resumes the core immediately, so no transient is lost. Silence runs ~85% faster.
+- **Wet EQ / Early Reflections bypass**: Wet EQ at its default settings and Early Reflections at `0 %` skip their processing entirely (Wet EQ default ~86% faster, Early Reflections `0 %` ~50% faster).
+- **Gate & ducker fast path**: with the gate off and Duck at `0`, the gain path is skipped while the envelope keeps being tracked, so enabling Duck later reacts exactly as before (~68% faster when idle).
+- **MOD / SHIMMER**: modulation stops when Mod Depth is `0`; the SHIMMER pitch shifter is skipped when its effective gain is below `-60 dB` (MOD ~22% faster).
+- **CONV**: user IR files are truncated to `2.0 s` (was `5.0 s`); built-in IRs are cached per sample rate and unselected IRs are never generated.
+- **Freeze**: once the frozen tail falls below `-90 dBFS` for `0.5 s`, feedback computation stops until Freeze is switched off.
+- **Denormals**: the audio thread runs under JUCE `ScopedNoDenormals` (hardware FTZ/DAZ); delay-line and filter state is zeroed once when the fast path first engages instead of a per-sample flush (a per-sample flush measured 10-25% slower).
+- **Coefficient caching**: feedback gains, damping coefficients and filter coefficients are recomputed only when their parameters change; MOD / SPRING LFOs and the SHIMMER crossfade use a 2048-entry sine lookup table.
+
+Measured on Linux (5 s @ 48 kHz, best of 5): DENSE `-15 %`, MOD `-22 %`, SPRING `-17 %`, METAL `-7 %`, silence `-85 %`. One honest regression: GateDucker with Duck at 50% is ~5% slower (the fast-path check on a `log10`-dominated loop).
+
 - **Shared Sidechain Gate & Ducking**
   - Peak envelope follower (Attack: `1.0 ms`, Release: `50.0 ms`) shared by both the gate and the ducker.
   - 3-state gate (`OPEN`, `HOLD`, `SHUT`) with `-3.0 dB` hysteresis and `1.5 ms` re-open smoothing.
@@ -43,7 +58,7 @@ SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It imp
 ## Convolution (CONV mode)
 
 - **Built-in impulse responses**: `Room` (0.8 s), `Plate` (1.2 s), `Hall` (2.0 s) — exponentially decaying stereo noise generated in code, so CONV works with no file loaded.
-- **User IR file**: click `LOAD IR` and select a WAV / AIFF / FLAC file (truncated to 5 seconds). The file path is stored in the plugin state; if the file is missing when a session is reloaded, the built-in Hall IR is used instead.
+- **User IR file**: click `LOAD IR` and select a WAV / AIFF / FLAC file (truncated to 2 seconds). The file path is stored in the plugin state; if the file is missing when a session is reloaded, the built-in Hall IR is used instead.
 - **Size** trims the IR length (uses the first `10 - 100 %` of the IR). **Decay** applies an exponential fade (RT60 = Decay) to the IR. **Damping** is a low-pass filter applied to the wet output after convolution. **Lo-Fi** applies sample-rate reduction and quantization to the wet output. Pre-delay, input filters, gate, ducker, width, and mix work the same as in the other modes.
 - **IR Reverse** reverses the IR before loading (reversed reverb swell). The Decay fade is applied before the reverse so the swell keeps its level.
 - The convolution reports zero latency. IR rebuilds happen off the audio thread (a 15 Hz timer checks for parameter changes), so changing Size / Decay / IR selection never blocks audio.

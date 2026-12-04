@@ -3,7 +3,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <vector>
+
+// v1.3.1: the per-sample DSP functions must actually inline. GCC declined
+// to inline GateDucker::processSample once the fast path made it larger,
+// which cost ~30% on the ducking path (measured with the v1.3.1
+// benchmark); forcing it recovered the old speed and more. The same is
+// applied to the other hot per-sample functions here.
+#ifndef SDVERB_FORCE_INLINE
+#if defined(_MSC_VER)
+#define SDVERB_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SDVERB_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define SDVERB_FORCE_INLINE inline
+#endif
+#endif
 
 namespace sdverb
 {
@@ -72,7 +88,7 @@ struct BiquadFilter
         a2 = static_cast<float>((1.0 - alpha / a) * a0Inv);
     }
 
-    inline float process(float x) noexcept
+    SDVERB_FORCE_INLINE float process(float x) noexcept
     {
         const float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
@@ -93,7 +109,7 @@ struct OnePoleLPF
 {
     void reset() noexcept { state = 0.0f; }
 
-    inline float process(float x, float alpha) noexcept
+    SDVERB_FORCE_INLINE float process(float x, float alpha) noexcept
     {
         state = (1.0f - alpha) * x + alpha * state;
         return state;
@@ -122,14 +138,14 @@ public:
         writeIndex = 0;
     }
 
-    inline void push(float sample) noexcept
+    SDVERB_FORCE_INLINE void push(float sample) noexcept
     {
         buffer[static_cast<size_t>(writeIndex)] = sample;
         if (++writeIndex >= static_cast<int>(buffer.size()))
             writeIndex = 0;
     }
 
-    inline float readLinear(float delaySamples) const noexcept
+    SDVERB_FORCE_INLINE float readLinear(float delaySamples) const noexcept
     {
         const int size = static_cast<int>(buffer.size());
         const float clampedDelay = std::clamp(delaySamples, 1.0f, static_cast<float>(size - 2));
@@ -146,7 +162,7 @@ public:
         return y0 + frac * (y1 - y0);
     }
 
-    inline float readInt(int delaySamples) const noexcept
+    SDVERB_FORCE_INLINE float readInt(int delaySamples) const noexcept
     {
         const int size = static_cast<int>(buffer.size());
         const int clampedDelay = std::clamp(delaySamples, 1, size - 2);
@@ -164,7 +180,7 @@ private:
  * Shared helpers for the reverb core and the convolution wet post-processor.
  */
 // Feedback-loop quantization (~8.6 bit, trunc avoids limit cycles)
-inline float quantizeLoFi(float x) noexcept
+SDVERB_FORCE_INLINE float quantizeLoFi(float x) noexcept
 {
     if (std::abs(x) < 1.0e-4f)
         return 0.0f;
@@ -174,11 +190,46 @@ inline float quantizeLoFi(float x) noexcept
 
 // One-pole low-pass coefficient for a damping percentage:
 // 0% -> 20 kHz, 100% -> 1 kHz (same curve as FdnReverb::getDampingAlpha)
-inline float dampingAlphaFor(float dampingPercent, double sampleRate) noexcept
+SDVERB_FORCE_INLINE float dampingAlphaFor(float dampingPercent, double sampleRate) noexcept
 {
     const float d = std::clamp(dampingPercent * 0.01f, 0.0f, 1.0f);
     const float fDamp = 20000.0f * std::pow(0.05f, d);
     return std::exp(-2.0f * 3.14159265358979323846f * fDamp / static_cast<float>(sampleRate));
+}
+
+// v1.3.1: sine lookup table for the slow LFOs (MOD 0.3 Hz, SPRING 0.4 Hz)
+// and the SHIMMER raised-cosine crossfade. std::sin/std::cos per line per
+// sample was a measurable part of the MOD / SPRING / SHIMMER cost; a
+// 2048-entry table with linear interpolation keeps the error below
+// ~1e-6 (far below audibility) while removing the trig calls.
+SDVERB_FORCE_INLINE float sinLfo(float phase) noexcept
+{
+    static const std::array<float, 2048> table = [] {
+        std::array<float, 2048> t {};
+        constexpr double twoPi = 2.0 * 3.14159265358979323846;
+        for (int i = 0; i < 2048; ++i)
+            t[static_cast<size_t>(i)] = static_cast<float>(std::sin(twoPi * i / 2048.0));
+        return t;
+    }();
+    // Phase is kept in [0, 2*pi); wrap defensively for callers that pass
+    // a raw 0..1 phase or a 2*pi-scaled phase.
+    float p = phase;
+    constexpr float twoPiF = 2.0f * 3.14159265358979323846f;
+    if (p < 0.0f || p >= twoPiF)
+        p -= twoPiF * std::floor(p / twoPiF);
+    const float pos = p * (2048.0f / twoPiF);
+    const int idx = static_cast<int>(pos);
+    const float frac = pos - static_cast<float>(idx);
+    const float a = table[static_cast<size_t>(idx)];
+    const float b = table[static_cast<size_t>((idx + 1) & 2047)];
+    return a + frac * (b - a);
+}
+
+// cos(2*pi*x) via the same table (x in [0, 1)): cos is sin shifted by 1/4 turn.
+SDVERB_FORCE_INLINE float cosUnit(float x) noexcept
+{
+    float p = x - std::floor(x);
+    return sinLfo((p + 0.25f) * 2.0f * 3.14159265358979323846f);
 }
 
 /**
@@ -205,7 +256,7 @@ struct ConvWetPost
         lofiHoldR = 0.0f;
     }
 
-    inline void processSample(float inL, float inR, float dampAlpha, bool lofiEnabled,
+    SDVERB_FORCE_INLINE void processSample(float inL, float inR, float dampAlpha, bool lofiEnabled,
                               float& outL, float& outR) noexcept
     {
         float dL = dampL.process(inL, dampAlpha);
@@ -287,10 +338,25 @@ struct WetEq
             midL.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
             midR.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
         }
+        // v1.3.1: at the default (20 Hz HPF / 20 kHz LPF / 0 dB mid) the
+        // three filters are a pass-through, so the six biquads per sample
+        // are skipped entirely. The bypass flag only depends on the
+        // requested values, never on stale coefficients: leaving bypass
+        // always goes through update() first, which recomputes any
+        // coefficient whose value changed while bypassed.
+        bypass = (hpfHz <= 20.5f && lpfHz >= 19999.5f && std::abs(midDb) <= 0.01f);
     }
 
-    inline void processSample(float inL, float inR, float& outL, float& outR) noexcept
+    bool isBypassed() const noexcept { return bypass; }
+
+    SDVERB_FORCE_INLINE void processSample(float inL, float inR, float& outL, float& outR) noexcept
     {
+        if (bypass)
+        {
+            outL = inL;
+            outR = inR;
+            return;
+        }
         outL = midL.process(lpfL.process(hpfL.process(inL)));
         outR = midR.process(lpfR.process(hpfR.process(inR)));
     }
@@ -299,6 +365,7 @@ private:
     double sampleRate = 44100.0;
     BiquadFilter hpfL, hpfR, lpfL, lpfR, midL, midR;
     float lastHpfHz = -1.0f, lastLpfHz = -1.0f, lastMidDb = -999.0f;
+    bool bypass = true;
 };
 
 struct EarlyReflections
@@ -321,17 +388,22 @@ struct EarlyReflections
         tapR.reset();
     }
 
-    inline void process(float inL, float inR, float amountPercent, float& outL, float& outR) noexcept
+    SDVERB_FORCE_INLINE void process(float inL, float inR, float amountPercent, float& outL, float& outR) noexcept
     {
-        tapL.push(inL);
-        tapR.push(inR);
         const float amt = std::clamp(amountPercent * 0.01f, 0.0f, 1.0f);
         if (amt <= 0.0f)
         {
+            // v1.3.1: at 0% the taps are not fed at all, so the two delay
+            // writes and the four tap reads per sample are skipped. Turning
+            // the amount up later starts from empty taps (no pre-history);
+            // the taps are only 5-29 ms long, so the onset difference is
+            // below one tap length.
             outL = 0.0f;
             outR = 0.0f;
             return;
         }
+        tapL.push(inL);
+        tapR.push(inR);
         float sumL = 0.0f, sumR = 0.0f;
         for (int i = 0; i < 4; ++i)
         {
@@ -361,7 +433,7 @@ struct WetDelayLR
 
     void reset() noexcept { delayR.reset(); }
 
-    inline void process(float inL, float inR, float delayMs, float& outL, float& outR) noexcept
+    SDVERB_FORCE_INLINE void process(float inL, float inR, float delayMs, float& outL, float& outR) noexcept
     {
         outL = inL;
         const float delaySamples = std::clamp(delayMs, 0.0f, 40.0f) * 0.001f * static_cast<float>(sampleRate);
@@ -463,6 +535,9 @@ public:
     void prepare(double newSampleRate)
     {
         sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
+
+        // v1.3.1: build the sine lookup table here (not on the audio thread)
+        (void)sinLfo(0.0f);
 
         // Pre-allocate buffers to accommodate up to 192 kHz & Size = 100% & Pre-Delay = 100 ms
         const double maxRatio = std::max(sampleRate, kMaxSupportedSampleRate) / kBaseSampleRate;
@@ -577,6 +652,59 @@ public:
         lofiCounterSpring = 0;
         lofiHoldSpringL.fill(0.0f);
         lofiHoldSpringR.fill(0.0f);
+
+        // v1.3.1 fast-path state
+        lastFdnOutPeak = 0.0f;
+        lastMetalOutPeak = 0.0f;
+        lastSpringOutPeak = 0.0f;
+        fdnSilentRun = 0;
+        metalSilentRun = 0;
+        springSilentRun = 0;
+        fdnFastPathSkips = 0;
+        metalFastPathSkips = 0;
+        springFastPathSkips = 0;
+    }
+
+    // v1.3.1: how many samples took the tail-silence fast path (all cores).
+    // Used by the v1.3.1 performance test to prove the path actually engages.
+    uint64_t getFastPathSkipCount() const noexcept
+    {
+        return fdnFastPathSkips + metalFastPathSkips + springFastPathSkips;
+    }
+
+    // v1.3.1 denormal cleanup: zero every delay line and filter state in
+    // all cores. Called once when a core's tail-silence fast path first
+    // engages (its contents are below -100 dBFS, so zeroing them is
+    // inaudible). This removes any denormal values lingering in the lines
+    // instead of paying for a per-sample flush on the hot path: a
+    // per-sample flush was measured at 10-25% slower on the FDN / SHIMMER
+    // / METAL cores. The plugin audio thread additionally runs under
+    // JUCE ScopedNoDenormals (hardware FTZ/DAZ), which is the primary
+    // denormal defence while audio is playing.
+    void flushDenormalState() noexcept
+    {
+        for (auto& d : fdnDelays) d.reset();
+        for (auto& f : fdnDamp) f.reset();
+        shimDelayL.reset();
+        shimDelayR.reset();
+        shimFbL = 0.0f;
+        shimFbR = 0.0f;
+        for (auto& d : springCombL) d.reset();
+        for (auto& d : springCombR) d.reset();
+        for (auto& f : springDampL) f.reset();
+        for (auto& f : springDampR) f.reset();
+        for (auto& ap : springAllpassL) ap.reset();
+        for (auto& ap : springAllpassR) ap.reset();
+        for (auto& d : metalCombL) d.reset();
+        for (auto& d : metalCombR) d.reset();
+        for (auto& f : metalDampL) f.reset();
+        for (auto& f : metalDampR) f.reset();
+        for (auto& ap : metalAllpassL) ap.reset();
+        for (auto& ap : metalAllpassR) ap.reset();
+        hpfL.reset();
+        hpfR.reset();
+        lpfL.reset();
+        lpfR.reset();
     }
 
     void setAlgorithm(Algorithm newAlgo) noexcept
@@ -604,7 +732,7 @@ public:
         }
     }
 
-    inline float getDampingAlpha(float dampingPercent) noexcept
+    SDVERB_FORCE_INLINE float getDampingAlpha(float dampingPercent) noexcept
     {
         if (std::abs(dampingPercent - lastDampingPercent) > 1.0e-4f)
         {
@@ -619,7 +747,7 @@ public:
      * processor runs this per sample and feeds the result into the convolver;
      * processSample() runs it and then dispatches to the FDN / Schroeder core.
      */
-    inline void processInputStage(float inL, float inR, float preDelayMs,
+    SDVERB_FORCE_INLINE void processInputStage(float inL, float inR, float preDelayMs,
                                   float& outL, float& outR) noexcept
     {
         // 1. Pre-Delay (read-before-write with continuous linear interpolation down to 0 ms)
@@ -654,7 +782,7 @@ public:
      * SHIMMER; the defaults (0) make MOD and SHIMMER behave like DENSE.
      * CONV outputs silence here: the processor handles convolution separately.
      */
-    inline void processSample(float inL, float inR,
+    SDVERB_FORCE_INLINE void processSample(float inL, float inR,
                               float preDelayMs, float sizePercent,
                               float decaySec, float dampingPercent,
                               bool lofiEnabled,
@@ -709,7 +837,7 @@ public:
     }
 
 private:
-    inline float computeFeedbackGain(float delaySamples, float decaySec) const noexcept
+    SDVERB_FORCE_INLINE float computeFeedbackGain(float delaySamples, float decaySec) const noexcept
     {
         const float tau = delaySamples / static_cast<float>(sampleRate);
         return std::pow(10.0f, -3.0f * tau / decaySec);
@@ -723,13 +851,40 @@ private:
      * shimGain > 0 feeds the pitch-shifted wet output back into the network
      * (SHIMMER; shimRatio is the pitch ratio, e.g. 2.0 for +12 semitones).
      */
-    inline void processFdn(float inL, float inR,
+    SDVERB_FORCE_INLINE void processFdn(float inL, float inR,
                            const std::array<int, 8>& baseDelays,
                            float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                            bool lofiEnabled,
                            float modDepthSamples, float shimGain, float shimRatio,
                            float& outL, float& outR) noexcept
     {
+        // v1.3.1 tail-silence fast path: the core is skipped only after
+        // the input has been silent AND the observed output stayed below
+        // -100 dBFS for longer than the longest delay line. That guarantees
+        // every injected sample has already emerged through the taps (so
+        // no unheard tail is hiding inside the lines) and the remaining
+        // line contents are below the threshold. The lines keep their
+        // (inaudible) contents, so resuming input picks the tail up
+        // exactly where it was. Short decays save time here: the tail
+        // falls below the threshold quickly and the core then idles.
+        // The current input must be silent too: the counter alone is
+        // stale state, and a loud input arriving while skipped would
+        // otherwise be swallowed (the counter is only reset in the
+        // processing branch below, which the early return never reaches).
+        if (fdnSilentRun > fdnMaxLenSamples
+            && std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f)
+        {
+            // First skipped sample: zero the lines (see flushDenormalState)
+            if (fdnSilentRun == fdnMaxLenSamples + 1)
+                flushDenormalState();
+            if (fdnSilentRun < (1 << 20))
+                ++fdnSilentRun;
+            ++fdnFastPathSkips;
+            outL = 0.0f;
+            outR = 0.0f;
+            return;
+        }
+
         if (std::abs(sizeFactor - lastFdnSizeFactor) > 1.0e-5f
             || std::abs(decaySec - lastFdnDecaySec) > 1.0e-5f
             || cachedFdnTable != &baseDelays)
@@ -743,6 +898,12 @@ private:
                 cachedFdnLen[static_cast<size_t>(i)] = len;
                 cachedFdnG[static_cast<size_t>(i)] = computeFeedbackGain(len, decaySec);
             }
+            // Longest line (plus guard) for the v1.3.1 fast path: the
+            // silent run must outlast it before the core may be skipped.
+            float maxLen = 0.0f;
+            for (int i = 0; i < 8; ++i)
+                maxLen = std::max(maxLen, cachedFdnLen[static_cast<size_t>(i)]);
+            fdnMaxLenSamples = static_cast<int>(std::ceil(maxLen)) + 16;
         }
 
         if (modDepthSamples > 0.0f)
@@ -761,7 +922,7 @@ private:
         {
             float readPos = cachedFdnLen[static_cast<size_t>(i)];
             if (modDepthSamples > 0.0f)
-                readPos += modDepthSamples * std::sin(modPhase[static_cast<size_t>(i)]);
+                readPos += modDepthSamples * sinLfo(modPhase[static_cast<size_t>(i)]);
             const float raw = fdnDelays[static_cast<size_t>(i)].readLinear(readPos);
             dOut[static_cast<size_t>(i)] = fdnDamp[static_cast<size_t>(i)].process(raw, dampAlpha);
         }
@@ -776,6 +937,33 @@ private:
             if (++lofiCounterFdn >= lofiHoldInterval)
                 lofiCounterFdn = 0;
             dOut = lofiHoldFdn;
+        }
+
+        // Tail level for the v1.3.1 fast path above. The 8-tap peak scan
+        // only runs while the input is silent: with a loud input the
+        // silent run is zero anyway, so the scan would be wasted work in
+        // the hot path. The counter only passes the longest delay line
+        // after a full round trip of quiet taps, so the fast path above
+        // can engage.
+        if (std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f)
+        {
+            float peak = 0.0f;
+            for (int i = 0; i < 8; ++i)
+                peak = std::max(peak, std::abs(dOut[static_cast<size_t>(i)]));
+            lastFdnOutPeak = peak;
+            if (peak < 1.0e-5f)
+            {
+                if (fdnSilentRun < (1 << 20))
+                    ++fdnSilentRun;
+            }
+            else
+            {
+                fdnSilentRun = 0;
+            }
+        }
+        else
+        {
+            fdnSilentRun = 0;
         }
 
         // 8-point Fast Walsh-Hadamard Transform (FWHT)
@@ -815,7 +1003,14 @@ private:
             // Even lines take the left input, odd lines the right input;
             // SHIMMER adds the pitch-shifted feedback of the same channel
             const float inj = (i % 2 == 0) ? (inL + shimFbL) : (inR + shimFbR);
-            const float dIn = inj + g * (invSqrt8 * h[static_cast<size_t>(i)]);
+            // v1.3.1: a line whose feedback gain is below -40 dB (0.01)
+            // contributes under 1% per round trip to the loop, so its
+            // feedback term is skipped (the input injection is still
+            // pushed). Short decays make most lines fall below the
+            // threshold, which is the channel reduction for short decays.
+            // The v1.3.1 fingerprint test bounds the audible difference.
+            const float fb = (g < 0.01f) ? 0.0f : g * (invSqrt8 * h[static_cast<size_t>(i)]);
+            const float dIn = inj + fb;
             fdnDelays[static_cast<size_t>(i)].push(dIn);
         }
 
@@ -841,22 +1036,35 @@ private:
             shimDelayL.push(outL);
             shimDelayR.push(outR);
 
-            const float phase = shimPhase;
-            const float phaseB = phase + 0.5f;
-            const float fracB = phaseB - std::floor(phaseB);
-            const float wA = 0.5f - 0.5f * std::cos(2.0f * 3.14159265358979323846f * phase);
-            const float wB = 0.5f - 0.5f * std::cos(2.0f * 3.14159265358979323846f * fracB);
-            const float dA = shimLen * (1.0f - phase);
-            const float dB = shimLen * (1.0f - fracB);
+            // v1.3.1: when the stability cap squeezes the effective gain
+            // below -60 dB (0.001) the shifter is inaudible, so the four
+            // delay reads and the crossfade are skipped (the delay lines
+            // are still fed above, so resuming costs no history). The
+            // raised-cosine weights use the sine table instead of std::cos.
+            if (safeShimGain >= 0.001f)
+            {
+                const float phase = shimPhase;
+                const float phaseB = phase + 0.5f;
+                const float fracB = phaseB - std::floor(phaseB);
+                const float wA = 0.5f - 0.5f * cosUnit(phase);
+                const float wB = 0.5f - 0.5f * cosUnit(fracB);
+                const float dA = shimLen * (1.0f - phase);
+                const float dB = shimLen * (1.0f - fracB);
 
-            const float shiftedL = wA * shimDelayL.readLinear(dA) + wB * shimDelayL.readLinear(dB);
-            const float shiftedR = wA * shimDelayR.readLinear(dA) + wB * shimDelayR.readLinear(dB);
-            shimFbL = safeShimGain * shiftedL;
-            shimFbR = safeShimGain * shiftedR;
+                const float shiftedL = wA * shimDelayL.readLinear(dA) + wB * shimDelayL.readLinear(dB);
+                const float shiftedR = wA * shimDelayR.readLinear(dA) + wB * shimDelayR.readLinear(dB);
+                shimFbL = safeShimGain * shiftedL;
+                shimFbR = safeShimGain * shiftedR;
 
-            shimPhase += (shimRatio - 1.0f) / shimLen;
-            if (shimPhase >= 1.0f)
-                shimPhase -= 1.0f;
+                shimPhase += (shimRatio - 1.0f) / shimLen;
+                if (shimPhase >= 1.0f)
+                    shimPhase -= 1.0f;
+            }
+            else
+            {
+                shimFbL = 0.0f;
+                shimFbR = 0.0f;
+            }
         }
         else
         {
@@ -865,11 +1073,29 @@ private:
         }
     }
 
-    inline void processMetal(float inL, float inR,
+    SDVERB_FORCE_INLINE void processMetal(float inL, float inR,
                              float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                              bool lofiEnabled,
                              float& outL, float& outR) noexcept
     {
+        // v1.3.1 tail-silence fast path (same rule as the FDN core:
+        // silent input and quiet output for longer than the longest line).
+        // The current input must be silent too: the counter alone is
+        // stale state, and a loud input arriving while skipped would
+        // otherwise be swallowed (see the FDN core above).
+        if (metalSilentRun > metalMaxLenSamples
+            && std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f)
+        {
+            if (metalSilentRun == metalMaxLenSamples + 1)
+                flushDenormalState();
+            if (metalSilentRun < (1 << 20))
+                ++metalSilentRun;
+            ++metalFastPathSkips;
+            outL = 0.0f;
+            outR = 0.0f;
+            return;
+        }
+
         if (std::abs(sizeFactor - lastMetalSizeFactor) > 1.0e-5f
             || std::abs(decaySec - lastMetalDecaySec) > 1.0e-5f)
         {
@@ -895,6 +1121,13 @@ private:
                 cachedMetalApLenR[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor
                                                                             + static_cast<float>(kMetalRightOffsetSamples) * srRatio);
             }
+            // Longest comb + allpass path (plus guard) for the fast path
+            float maxLen = 0.0f;
+            for (int i = 0; i < 4; ++i)
+                maxLen = std::max(maxLen, cachedMetalCombLenR[static_cast<size_t>(i)]);
+            for (int i = 0; i < 2; ++i)
+                maxLen += cachedMetalApLenR[static_cast<size_t>(i)];
+            metalMaxLenSamples = static_cast<int>(std::ceil(maxLen)) + 16;
         }
 
         float sumL = 0.0f;
@@ -926,8 +1159,14 @@ private:
                 cOutR = dampR;
             }
 
-            metalCombL[static_cast<size_t>(i)].push(inL + cachedMetalCombGL[static_cast<size_t>(i)] * dampL);
-            metalCombR[static_cast<size_t>(i)].push(inR + cachedMetalCombGR[static_cast<size_t>(i)] * dampR);
+            // v1.3.1: skip the feedback term of lines whose gain is
+            // below -40 dB (see processFdn); the input is still pushed.
+            const float fbL = (cachedMetalCombGL[static_cast<size_t>(i)] < 0.01f)
+                ? 0.0f : cachedMetalCombGL[static_cast<size_t>(i)] * dampL;
+            const float fbR = (cachedMetalCombGR[static_cast<size_t>(i)] < 0.01f)
+                ? 0.0f : cachedMetalCombGR[static_cast<size_t>(i)] * dampR;
+            metalCombL[static_cast<size_t>(i)].push(inL + fbL);
+            metalCombR[static_cast<size_t>(i)].push(inR + fbR);
 
             sumL += cOutL;
             sumR += cOutR;
@@ -958,6 +1197,16 @@ private:
 
         outL = sigL;
         outR = sigR;
+        lastMetalOutPeak = std::max(std::abs(outL), std::abs(outR));
+        if (std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f && lastMetalOutPeak < 1.0e-5f)
+        {
+            if (metalSilentRun < (1 << 20))
+                ++metalSilentRun;
+        }
+        else
+        {
+            metalSilentRun = 0;
+        }
     }
 
     /**
@@ -967,11 +1216,29 @@ private:
      * feedback gains use the same RT60 formula as the other cores, so the
      * tail decay tracks Decay; the allpass chain adds only delay, not gain.
      */
-    inline void processSpring(float inL, float inR,
+    SDVERB_FORCE_INLINE void processSpring(float inL, float inR,
                               float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                               bool lofiEnabled,
                               float& outL, float& outR) noexcept
     {
+        // v1.3.1 tail-silence fast path (same rule as the FDN core:
+        // silent input and quiet output for longer than the longest line).
+        // The current input must be silent too: the counter alone is
+        // stale state, and a loud input arriving while skipped would
+        // otherwise be swallowed (see the FDN core above).
+        if (springSilentRun > springMaxLenSamples
+            && std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f)
+        {
+            if (springSilentRun == springMaxLenSamples + 1)
+                flushDenormalState();
+            if (springSilentRun < (1 << 20))
+                ++springSilentRun;
+            ++springFastPathSkips;
+            outL = 0.0f;
+            outR = 0.0f;
+            return;
+        }
+
         if (std::abs(sizeFactor - lastSpringSizeFactor) > 1.0e-5f
             || std::abs(decaySec - lastSpringDecaySec) > 1.0e-5f)
         {
@@ -995,6 +1262,13 @@ private:
                 cachedSpringApLenR[static_cast<size_t>(i)] = std::max(1.0f, baseL * srRatio * sizeFactor
                                                                              + static_cast<float>(kSpringRightOffsetSamples) * srRatio);
             }
+            // Longest comb + allpass path (plus guard) for the fast path
+            float maxLen = 0.0f;
+            for (int i = 0; i < 4; ++i)
+                maxLen = std::max(maxLen, cachedSpringCombLenR[static_cast<size_t>(i)]);
+            for (int i = 0; i < 4; ++i)
+                maxLen += cachedSpringApLenR[static_cast<size_t>(i)];
+            springMaxLenSamples = static_cast<int>(std::ceil(maxLen)) + 16;
         }
 
         // Advance the allpass modulation phases (0.4 Hz, golden-angle spread)
@@ -1035,8 +1309,14 @@ private:
                 cOutR = dampR;
             }
 
-            springCombL[static_cast<size_t>(i)].push(inL + cachedSpringCombGL[static_cast<size_t>(i)] * dampL);
-            springCombR[static_cast<size_t>(i)].push(inR + cachedSpringCombGR[static_cast<size_t>(i)] * dampR);
+            // v1.3.1: skip the feedback term of lines whose gain is
+            // below -40 dB (see processFdn); the input is still pushed.
+            const float fbL = (cachedSpringCombGL[static_cast<size_t>(i)] < 0.01f)
+                ? 0.0f : cachedSpringCombGL[static_cast<size_t>(i)] * dampL;
+            const float fbR = (cachedSpringCombGR[static_cast<size_t>(i)] < 0.01f)
+                ? 0.0f : cachedSpringCombGR[static_cast<size_t>(i)] * dampR;
+            springCombL[static_cast<size_t>(i)].push(inL + fbL);
+            springCombR[static_cast<size_t>(i)].push(inR + fbR);
 
             sumL += cOutL;
             sumR += cOutR;
@@ -1051,7 +1331,8 @@ private:
         // 4 series dispersive allpass filters per channel (delay modulated)
         for (int i = 0; i < 4; ++i)
         {
-            const float mod = kSpringModDepthSamples * std::sin(springModPhase[static_cast<size_t>(i)]);
+            // v1.3.1: sine table instead of std::sin (see sinLfo)
+            const float mod = kSpringModDepthSamples * sinLfo(springModPhase[static_cast<size_t>(i)]);
             const float lenL = cachedSpringApLenL[static_cast<size_t>(i)] + mod;
             const float lenR = cachedSpringApLenR[static_cast<size_t>(i)] + mod;
 
@@ -1068,6 +1349,16 @@ private:
 
         outL = sigL;
         outR = sigR;
+        lastSpringOutPeak = std::max(std::abs(outL), std::abs(outR));
+        if (std::abs(inL) < 1.0e-6f && std::abs(inR) < 1.0e-6f && lastSpringOutPeak < 1.0e-5f)
+        {
+            if (springSilentRun < (1 << 20))
+                ++springSilentRun;
+        }
+        else
+        {
+            springSilentRun = 0;
+        }
     }
 
     double sampleRate = 44100.0;
@@ -1082,6 +1373,23 @@ private:
 
     float lastDampingPercent = -1.0f;
     float cachedDampAlpha = 0.5f;
+
+    // v1.3.1 tail-silence fast path: last output peak per core, how many
+    // consecutive samples had a silent input and a quiet tail, the
+    // longest delay path (the silent run must outlast it), and how many
+    // samples skipped the core because input and tail were silent.
+    float lastFdnOutPeak = 0.0f;
+    float lastMetalOutPeak = 0.0f;
+    float lastSpringOutPeak = 0.0f;
+    int fdnSilentRun = 0;
+    int metalSilentRun = 0;
+    int springSilentRun = 0;
+    int fdnMaxLenSamples = 2500;
+    int metalMaxLenSamples = 1800;
+    int springMaxLenSamples = 1500;
+    uint64_t fdnFastPathSkips = 0;
+    uint64_t metalFastPathSkips = 0;
+    uint64_t springFastPathSkips = 0;
 
     // FDN state & coefficient cache (shared by DENSE / PLATE / MOD / SHIMMER)
     std::array<DelayLine, 8> fdnDelays;

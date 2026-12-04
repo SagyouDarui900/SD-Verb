@@ -359,22 +359,35 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     // 3. Stereo Width (M/S). 2-Stage ducking (v1.3.0): while the ducker is
     // active, the second stage widens the tail further (side grows as the
     // duck gain falls) and applies a second, shallower duck on top.
-    const float mid  = 0.5f * (wetL + wetR);
-    const float side = 0.5f * (wetL - wetR);
-    float w = width * 0.01f;
-    float widL = mid + w * side;
-    float widR = mid - w * side;
-    if (duckMode == 1)
+    const float w = width * 0.01f;
+    float widL = 0.0f, widR = 0.0f;
+    // v1.3.1: Width 100% with Single ducking is the identity (mid + side
+    // is the left channel, mid - side is the right), so the M/S math is
+    // skipped entirely. The difference from the computed form is only
+    // float rounding (~1e-7).
+    if (duckMode == 0 && std::abs(w - 1.0f) < 1.0e-4f)
     {
-        const float duckDepth = 1.0f - gdResult.duckGain;
-        if (duckDepth > 0.0f)
+        widL = wetL;
+        widR = wetR;
+    }
+    else
+    {
+        const float mid  = 0.5f * (wetL + wetR);
+        const float side = 0.5f * (wetL - wetR);
+        widL = mid + w * side;
+        widR = mid - w * side;
+        if (duckMode == 1)
         {
-            const float w2 = w * (1.0f + 0.5f * duckDepth);
-            widL = mid + w2 * side;
-            widR = mid - w2 * side;
-            const float stage2Gain = 1.0f - 0.3f * std::clamp(duckAmt * 0.01f, 0.0f, 1.0f) * duckDepth;
-            widL *= stage2Gain;
-            widR *= stage2Gain;
+            const float duckDepth = 1.0f - gdResult.duckGain;
+            if (duckDepth > 0.0f)
+            {
+                const float w2 = w * (1.0f + 0.5f * duckDepth);
+                widL = mid + w2 * side;
+                widR = mid - w2 * side;
+                const float stage2Gain = 1.0f - 0.3f * std::clamp(duckAmt * 0.01f, 0.0f, 1.0f) * duckDepth;
+                widL *= stage2Gain;
+                widR *= stage2Gain;
+            }
         }
     }
 
@@ -591,12 +604,23 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
                 // v1.3.0 wet path: early reflections + wet-only EQ (Freeze is
                 // not applied to CONV: the IR tail cannot be held by the core)
-                float erL = 0.0f, erR = 0.0f;
-                earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
-                wetL += erL;
-                wetR += erR;
+                // v1.3.1: both are skipped at their bypass values (ER 0%,
+                // WetEq at its defaults), so the default CONV path pays no
+                // wet-path cost at all.
+                if (curErAmount > 0.0f)
+                {
+                    float erL = 0.0f, erR = 0.0f;
+                    earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+                    wetL += erL;
+                    wetR += erR;
+                }
+                // update() is cheap (three cached compares) and must run
+                // every sample: skipping it while bypassed would leave the
+                // bypass flag stale and the EQ would never come back when
+                // a knob moves away from the defaults.
                 wetEq.update(curWetHpf, curWetLpf, curWetMid);
-                wetEq.processSample(wetL, wetR, wetL, wetR);
+                if (!wetEq.isBypassed())
+                    wetEq.processSample(wetL, wetR, wetL, wetR);
 
                 lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
                                                gateEnabled, curGateThresh, holdSamples,
@@ -658,16 +682,54 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         // 1. Reverb Core (MOD / SHIMMER values are ignored by the other modes)
         float wetL = 0.0f;
         float wetR = 0.0f;
-        reverbEngine.processSample(coreInL, coreInR, curPredelay, curSize, coreDecay, curDamping,
-                                   lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio);
+        // v1.3.1 Freeze exhaustion: once the frozen tail has stayed below
+        // -90 dBFS for 0.5 s, the core is skipped until Freeze is switched
+        // off. The input stage still runs so the pre-delay line and the
+        // input filters stay fresh for when Freeze is released.
+        if (freezeOn && freezeExhausted)
+        {
+            float dummyL = 0.0f, dummyR = 0.0f;
+            reverbEngine.processInputStage(coreInL, coreInR, curPredelay, dummyL, dummyR);
+        }
+        else
+        {
+            reverbEngine.processSample(coreInL, coreInR, curPredelay, curSize, coreDecay, curDamping,
+                                       lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio);
+            if (freezeOn)
+            {
+                const float wetPeak = std::max(std::abs(wetL), std::abs(wetR));
+                if (wetPeak < 3.16227766e-5f) // -90 dBFS
+                {
+                    if (++freezeSilentCounter >= static_cast<int>(sr * 0.5))
+                        freezeExhausted = true;
+                }
+                else
+                {
+                    freezeSilentCounter = 0;
+                }
+            }
+        }
+        if (!freezeOn)
+        {
+            freezeExhausted = false;
+            freezeSilentCounter = 0;
+        }
 
         // 1b. v1.3.0 wet path: early reflections + wet-only EQ
-        float erL = 0.0f, erR = 0.0f;
-        earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
-        wetL += erL;
-        wetR += erR;
+        // v1.3.1: both are skipped at their bypass values (ER 0%, WetEq
+        // at its defaults). WetEq::update() still runs every sample (see
+        // the CONV path): skipping it while bypassed would leave the
+        // bypass flag stale.
+        if (curErAmount > 0.0f)
+        {
+            float erL = 0.0f, erR = 0.0f;
+            earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+            wetL += erL;
+            wetR += erR;
+        }
         wetEq.update(curWetHpf, curWetLpf, curWetMid);
-        wetEq.processSample(wetL, wetR, wetL, wetR);
+        if (!wetEq.isBypassed())
+            wetEq.processSample(wetL, wetR, wetL, wetR);
 
         // 2-6. Gate & Ducking -> Width -> Mix -> Scope -> Silence detection
         lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
@@ -867,6 +929,11 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
 
     // 1. Source IR: the user file (if selected and loaded), else a built-in
     //    generated IR. "User File" with no file loaded falls back to Hall.
+    //    v1.3.1: the user IR is truncated to 2.0 s at load time (see
+    //    kMaxUserIrSeconds), so the rebuild below only ever trims from a
+    //    source that is already short; built-in IRs come from the cache
+    //    instead of being regenerated on every Size / Decay change, and
+    //    IRs that are not selected are never generated at all.
     juce::AudioBuffer<float> source;
     double sourceSr = sr;
     if (irSelect == 3 && hasUserIr())
@@ -876,7 +943,8 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     }
     else
     {
-        source = generateBuiltInIr(irSelect == 3 ? 2 : irSelect, sr);
+        const int builtInIndex = (irSelect == 3) ? 2 : irSelect;
+        source.makeCopyOf(getBuiltInIr(builtInIndex, sr));
         sourceSr = sr;
     }
 
@@ -928,6 +996,26 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     lastAppliedConvSampleRate = sr;
     lastAppliedIrGeneration = generation;
     convIrLoaded = true;
+}
+
+const juce::AudioBuffer<float>& SDVerbAudioProcessor::getBuiltInIr(int index, double sampleRate)
+{
+    const int safeIndex = juce::jlimit(0, 2, index);
+    // The cache is per sample rate: a rate change invalidates all three.
+    // Only the requested IR is generated; the other two stay empty until
+    // they are selected.
+    if (builtInIrCacheSampleRate != sampleRate
+        || builtInIrCache[static_cast<size_t>(safeIndex)].getNumSamples() == 0)
+    {
+        if (builtInIrCacheSampleRate != sampleRate)
+        {
+            for (auto& cached : builtInIrCache)
+                cached = juce::AudioBuffer<float>();
+            builtInIrCacheSampleRate = sampleRate;
+        }
+        builtInIrCache[static_cast<size_t>(safeIndex)] = generateBuiltInIr(safeIndex, sampleRate);
+    }
+    return builtInIrCache[static_cast<size_t>(safeIndex)];
 }
 
 juce::AudioBuffer<float> SDVerbAudioProcessor::generateBuiltInIr(int index, double sampleRate)

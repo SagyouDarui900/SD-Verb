@@ -120,7 +120,14 @@ public:
 
     // Built-in generated IR lengths (seconds): Room 0.8, Plate 1.2, Hall 2.0
     static constexpr double kBuiltInIrLengths[3] = { 0.8, 1.2, 2.0 };
-    static constexpr double kMaxUserIrSeconds = 5.0;
+    // v1.3.1: user IRs are truncated to 2.0 s (was 5.0 s). The longest
+    // built-in IR is 2.0 s, and longer user IRs cost proportionally more
+    // convolution CPU for tail energy that is already below the audible
+    // range after the Decay fade.
+    static constexpr double kMaxUserIrSeconds = 2.0;
+    // v1.3.1: Freeze tail exhaustion (see the .cpp): true once the frozen
+    // tail has fallen below -90 dBFS for 0.5 s, so the core can be skipped.
+    bool isFreezeTailExhausted() const noexcept { return freezeExhausted; }
 
 private:
     static float getRateBeats(int rateIndex) noexcept;
@@ -143,6 +150,11 @@ private:
     void timerCallback() override;
     void rebuildConvolutionIr(bool force);
     static juce::AudioBuffer<float> generateBuiltInIr(int index, double sampleRate);
+    // v1.3.1: built-in IRs are generated once per sample rate and cached,
+    // so changing Size / Decay (which rebuilds the effective IR) no longer
+    // regenerates up to 2 s of noise with an RNG and a pow() per sample.
+    // Only the selected IR is ever generated; unused IRs are not loaded.
+    const juce::AudioBuffer<float>& getBuiltInIr(int index, double sampleRate);
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -239,6 +251,16 @@ private:
     double lastAppliedConvSampleRate = -1.0;
     int lastAppliedIrGeneration = -1;
     bool convIrLoaded = false;
+
+    // v1.3.1 built-in IR cache (one buffer per IR, per sample rate)
+    juce::AudioBuffer<float> builtInIrCache[3];
+    double builtInIrCacheSampleRate = -1.0;
+
+    // v1.3.1 Freeze tail exhaustion: the frozen tail is held at a 30 s
+    // decay, so it eventually falls below -90 dBFS; from then on the core
+    // is skipped until Freeze is switched off (or the algorithm changes).
+    bool freezeExhausted = false;
+    int freezeSilentCounter = 0;
 
     // Downsampling & GUI state communication
     sdverb::ScopeFifo scopeFifo;

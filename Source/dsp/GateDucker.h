@@ -3,6 +3,19 @@
 #include <algorithm>
 #include <cmath>
 
+// v1.3.1: see the same macro in dsp/FdnReverb.h. The per-sample function
+// must actually inline: GCC declined to inline processSample once the
+// fast path made it larger, which cost ~30% on the ducking path.
+#ifndef SDVERB_FORCE_INLINE
+#if defined(_MSC_VER)
+#define SDVERB_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SDVERB_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define SDVERB_FORCE_INLINE inline
+#endif
+#endif
+
 namespace sdverb
 {
 
@@ -61,7 +74,7 @@ public:
     /**
      * Process 1 stereo sample of sidechain detection and compute Gate & Ducking gains.
      */
-    inline ProcessResult processSample(float dryL, float dryR,
+    SDVERB_FORCE_INLINE ProcessResult processSample(float dryL, float dryR,
                                        bool gateEnabled, float gateThreshDb,
                                        int holdSamples, float gateReleaseMs,
                                        float duckAmountPercent) noexcept
@@ -72,6 +85,28 @@ public:
             envIn = envAttackAlpha * envIn + (1.0f - envAttackAlpha) * xPeak;
         else
             envIn = envReleaseAlpha * envIn + (1.0f - envReleaseAlpha) * xPeak;
+
+        // v1.3.1 fast path: with the gate off and no ducking, both gains
+        // are 1.0 (ramping back there with the same time constants if they
+        // were not). The envelope above is still tracked, so enabling the
+        // gate or the ducker later starts from a fresh envelope instead of
+        // a stale one. This skips the gate state machine and the log10
+        // below, which was computed on every sample even at Ducking 0%.
+        const float duckAmountEarly = std::clamp(duckAmountPercent * 0.01f, 0.0f, 1.0f);
+        if (!gateEnabled && duckAmountEarly <= 0.0f)
+        {
+            if (gateGain < 1.0f)
+                gateGain = gateOpenAlpha * gateGain + (1.0f - gateOpenAlpha) * 1.0f;
+            else
+                gateGain = 1.0f;
+            if (duckGain < 1.0f)
+                duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * 1.0f;
+            else
+                duckGain = 1.0f;
+            currentGateState = GateState::Bypass;
+            holdCounter = 0;
+            return { envIn, gateGain, duckGain, currentGateState };
+        }
 
         // 2. 3-State Gate & Hold (with -3.0 dB hysteresis)
         if (!gateEnabled)
@@ -121,15 +156,25 @@ public:
         }
 
         // 3. Built-in Reverb Ducking (Fixed threshold -36.0 dB)
-        const float envDb = 20.0f * std::log10(std::max(envIn, 1.0e-5f));
-        const float over = std::clamp((envDb - (-36.0f)) / 36.0f, 0.0f, 1.0f);
-        const float duckAmount = std::clamp(duckAmountPercent * 0.01f, 0.0f, 1.0f);
-        const float gTarget = 1.0f - duckAmount * over;
+        // v1.3.1: the log10 is only needed while ducking is active. At
+        // Ducking 0% the target is always 1.0, so the gain just releases
+        // toward 1.0 with the same time constant as before.
+        const float duckAmount = duckAmountEarly;
+        if (duckAmount > 0.0f)
+        {
+            const float envDb = 20.0f * std::log10(std::max(envIn, 1.0e-5f));
+            const float over = std::clamp((envDb - (-36.0f)) / 36.0f, 0.0f, 1.0f);
+            const float gTarget = 1.0f - duckAmount * over;
 
-        if (gTarget < duckGain)
-            duckGain = duckAttackAlpha * duckGain + (1.0f - duckAttackAlpha) * gTarget;
-        else
-            duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * gTarget;
+            if (gTarget < duckGain)
+                duckGain = duckAttackAlpha * duckGain + (1.0f - duckAttackAlpha) * gTarget;
+            else
+                duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * gTarget;
+        }
+        else if (duckGain < 1.0f)
+        {
+            duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * 1.0f;
+        }
 
         return { envIn, gateGain, duckGain, currentGateState };
     }
