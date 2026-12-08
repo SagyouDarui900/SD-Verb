@@ -36,13 +36,13 @@ inline float getPreDelayRateBeats(int rateIndex) noexcept
 }
 
 // v1.3.0 Decay Sync: reverb time follows the tempo, 60 / BPM * 10 seconds
-// (e.g. 140 BPM -> 4.28571 s). The 5.0 s cap halves the value at slow tempos
-// (60 BPM would be 10 s -> 5.0 s), matching the wiki guideline.
+// (e.g. 140 BPM -> 4.28571 s). v1.5.0: the 10.0 s cap matches the extended
+// Decay range (60 BPM is exactly 10 s now, no longer halved).
 inline float decaySyncSeconds(double bpm) noexcept
 {
     const double safeBpm = (bpm > 0.0) ? bpm : 120.0;
     const double seconds = 60.0 / safeBpm * 10.0;
-    return static_cast<float>(std::clamp(seconds, 0.05, 5.0));
+    return static_cast<float>(std::clamp(seconds, 0.05, 10.0));
 }
 
 } // namespace sdverb

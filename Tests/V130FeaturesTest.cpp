@@ -83,8 +83,9 @@ void testDecaySync()
     checkNear(sdverb::decaySyncSeconds(140.0), 4.28571f, 0.001f, "decay sync 140 BPM");
     checkNear(sdverb::decaySyncSeconds(120.0), 5.0f, 0.001f, "decay sync 120 BPM");
     checkNear(sdverb::decaySyncSeconds(240.0), 2.5f, 0.001f, "decay sync 240 BPM");
-    // Slow tempos are halved by the 5.0 s cap (60 BPM would be 10 s)
-    checkNear(sdverb::decaySyncSeconds(60.0), 5.0f, 0.001f, "decay sync 60 BPM capped");
+    // v1.5.0: the cap is 10.0 s (was 5.0 s), so 60 BPM reaches the
+    // full 10 s instead of being halved
+    checkNear(sdverb::decaySyncSeconds(60.0), 10.0f, 0.001f, "decay sync 60 BPM capped");
     checkNear(sdverb::decaySyncSeconds(0.0), 5.0f, 0.001f, "decay sync invalid BPM");
     std::cout << "  [OK] decay sync 60/BPM*10 s with 5 s cap\n";
 }

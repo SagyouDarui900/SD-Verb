@@ -2,24 +2,26 @@
 
 [English](README.md) | [日本語](README.ja.md)
 
-SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It implements seven reverb algorithms — Feedback Delay Network (FDN), Schroeder, plate, modulated, shimmer, spring, and convolution — combined with a synchronized gate and built-in reverb ducker.
+SD-Verb is a 64-bit VST3 audio reverb plugin written in C++20 and JUCE 8. It implements nine reverb algorithms — Feedback Delay Network (FDN), Schroeder, plate, modulated, shimmer, spring, convolution, chamber, and room — combined with a synchronized gate and built-in reverb ducker.
 
 ## Features
 
-- **Seven Reverb Algorithms**
+- **Nine Reverb Algorithms**
   - **DENSE**: 8-channel Hadamard Feedback Delay Network using Fast Walsh-Hadamard Transform (FWHT).
   - **METAL**: 4 parallel comb filters followed by 2 series Schroeder allpass filters per channel, with a +23 sample offset on the right channel at 44.1 kHz base rate.
   - **PLATE**: 8-channel Hadamard FDN with shorter, more closely spaced delay lengths than DENSE (fast build-up, bright tail).
-  - **MOD**: DENSE FDN with a slow 0.3 Hz LFO modulating the delay lengths (depth controlled by Mod Depth).
+  - **MOD**: DENSE FDN with an LFO modulating the delay lengths (depth controlled by Mod Depth, rate by Mod Rate: `0.05 - 10 Hz`, default `0.3 Hz`).
   - **SHIMMER**: DENSE FDN with a pitch shifter in the feedback path (interval +12 / +7 / +19 semitones, amount controlled by Shimmer Amount).
   - **SPRING**: 4 parallel comb filters followed by 4 series dispersive allpass filters per channel, with slow delay modulation for a drippy retro character.
   - **CONV**: Zero-latency partitioned convolution (JUCE `juce::dsp::Convolution`) with built-in generated impulse responses (Room 0.8 s, Plate 1.2 s, Hall 2.0 s) or a user-loaded WAV / AIFF / FLAC file.
+  - **CHAMBER**: 8-channel Hadamard FDN with shorter, more closely spaced delay lengths than DENSE (denser build-up, shorter tail).
+  - **ROOM**: 8-channel Hadamard FDN with much shorter delay lengths than DENSE (small-room early reflections, short tail).
 - **Input Conditioning**
   - Linearly interpolated pre-delay (`0.0 - 100.0 ms`).
   - 2nd-order Butterworth high-pass (`20 - 1000 Hz`, Q = 0.7071) and low-pass (`1000 - 20000 Hz`, Q = 0.7071) input filters.
 ## v1.3.0: Wet & Sync
 
-- **BPM Sync (expanded)**: Pre-Delay rates extended with `1/4`, `1/2`, `1/8D`, `1/4D` (existing rates are unchanged). **Manual BPM** (`20 - 300 BPM`) is used when **Use Host BPM** is off or the DAW gives no BPM. **Decay Sync** makes the decay time follow the tempo: `60 / BPM x 10 s` (e.g. `140 BPM -> 4.29 s`); the `5.0 s` cap halves the value at slow tempos (`60 BPM` would be `10 s`).
+- **BPM Sync (expanded)**: Pre-Delay rates extended with `1/4`, `1/2`, `1/8D`, `1/4D` (existing rates are unchanged). **Manual BPM** (`20 - 300 BPM`) is used when **Use Host BPM** is off or the DAW gives no BPM. **Decay Sync** makes the decay time follow the tempo: `60 / BPM x 10 s` (e.g. `140 BPM -> 4.29 s`); since v1.5.0 the cap is `10.0 s`, so `60 BPM` reaches the full `10 s`.
 - **Wet EQ**: HPF (`20 - 1000 Hz`), LPF (`1000 - 20000 Hz`), and a `500 Hz` peaking cut/boost (`-24 - +6 dB`) applied to the Wet signal only, so the Dry signal is never coloured. The `500 Hz` cut follows the wiki guideline of cutting the low/mid band out of the reverb tail.
 - **Early Reflections**: Four fixed taps (`5 / 11 / 19 / 29 ms`) mixed into the Wet signal (`0 - 100 %`). `0 %` is a true bypass.
 - **Freeze**: Holds the tail already in the reverb core by muting the core input and holding the feedback at a `30 s` decay. Engage it after playing a chord or phrase; enabling it on an empty core produces silence. Not applied to `CONV` (the IR tail cannot be held by the core).
@@ -60,6 +62,19 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 - **Output Limiter + Output Gain**: a soft limiter with a `-0.2 dBFS` ceiling (default `ON`) and output gain (`-24 - +12 dB`, default `0 dB`) are added at the output stage. With the limiter on, the `Width 200 %` case (wet RMS up about `+4 dB`) no longer exceeds `0 dBFS`. With the gain at `0 dB` and the limiter inactive, the output is unchanged.
 - **Early / Late Balance + ER Size**: Early Reflections now have a balance (`0 - 100 %`, default `50 %`; `0 %` silences the ERs, `100 %` doubles their level) and a size factor (`0.5 - 2.0x`, default `1.0x`) that scales the four tap delays (`5 / 11 / 19 / 29 ms`). The ER Amount `0 %` bypass is unchanged.
 - **A/B Slots + Mix Lock**: two A/B slots save and recall the full state (A/B buttons in the visualizer header), and Mix Lock keeps only Mix when switching presets. A/B recall restores state silently (no host notification), like the v1.3.2 L4 restore rule; preset changes still notify the host as before.
+
+## v1.5.0: Band Decay, Diffusion, Chamber / Room, Tail Modes
+
+47 parameters (was 41). The 6 new parameters are appended after the existing 41, so the order and IDs of the existing parameters are unchanged. Zero latency is unchanged. No DSP change at the new defaults: existing presets sound identical (verified bit-identical in ProcessorTest).
+
+- **Decay range extended to 10 s**: Decay is now `0.05 - 10.00 s` (was `0.05 - 5.00 s`); Decay Sync is capped at `10.0 s` as well, so `60 BPM` reaches the full `10 s`. Old saved states need no migration: JUCE's `AudioProcessorValueTreeState` stores plain (denormalised) values, so an old `0.80 s` still loads as `0.80 s` under the new range (verified by `testV150DecayOldStateLoads`).
+- **Band Decay**: separate Decay multipliers for the low (`<= 200 Hz`), mid, and high (`>= 2 kHz`) bands (`0.25 - 4.0x`, default `1.0x` each). The FDN feedback loop splits each line's output with 2nd-order Butterworth low-pass / high-pass filters (mid = input − low − high, so the three bands sum to the input exactly) and scales each band's feedback gain. The effective loop gain is clamped to `0.995`, so the bands cannot make the FDN diverge. When all three multipliers are `1.0`, the band path is skipped entirely and the output is bit-identical to before. Applies to the FDN cores only (`DENSE`, `PLATE`, `MOD`, `SHIMMER`, `CHAMBER`, `ROOM`); `METAL`, `SPRING`, and `CONV` ignore it (the knobs are hidden in those modes).
+- **Diffusion**: FDN diffusion (`0 - 100 %`, default `100 %`). `100 %` is the full Hadamard mixing used before; `0 %` feeds each line back into itself only. The loop gain never exceeds the nominal gain, so the FDN stays stable. FDN cores only.
+- **MOD Rate**: the MOD LFO rate (`0.05 - 10 Hz`, default `0.3 Hz`, the fixed rate used before). MOD mode only.
+- **Chamber / Room**: two new algorithms appended after `CONV`, so the existing 7 modes keep their numbers and behaviour. `CHAMBER` reuses the FDN structure with shorter, more closely spaced delays than `DENSE` (denser build-up, shorter tail); `ROOM` uses much shorter delays (small-room early reflections, short tail).
+- **Tail Mode**: `NORMAL` / `REVERSE` / `NONLIN` (default `NORMAL`). No lookahead, so latency stays at 0 samples. `REVERSE` suppresses the Wet while dry input is active and swells it up over ~150 ms after the dry stops, using the tail already in the core. `NONLIN` holds the Wet at full level for 40% of the Decay time after the dry stops (clamped to `50 ms - 2 s`), then cuts it in ~40 ms. Both are wet-envelope shapes applied after the Wet EQ, before the gate / width / mix stage, and work with the gate off; `NORMAL` is a pass-through. The dry-activity threshold is about `-34 dBFS` with a 50 ms release on the dry envelope.
+
+- **UI**: the visualizer header no longer collides with MIX LOCK / A / B / preset (the `ENVELOPE SCOPE` badge is 120 px and the `(1.28s)` window length moved inside the scope, top right; every header element keeps at least a 6 px gap). The three columns are four equal-height rows (knobs are slightly smaller); the bottom strip has a `4. WET & SYNC` section header, a 12 px bottom margin, and a 10 px right margin. Auxiliary lines (scope dB grid, dividers, OFF button and combo outlines, knob track arcs and unreached dots) use a calm neutral grey (`borderLine`); the accent orange is reserved for current values, waveforms, and active buttons, in all four themes. The shape guide keeps ~14 px between the graph area and the L/R bar, and the sidebar honeycomb / 45-degree lines moved away from the `SD-Verb` logo.
 
 - **Shared Sidechain Gate & Ducking**
   - Peak envelope follower (Attack: `1.0 ms`, Release: `50.0 ms`) shared by both the gate and the ducker.
@@ -102,9 +117,9 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 
 | Parameter ID | Name | Range | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV` | `DENSE` | Reverb algorithm selection (flushes delay buffers on switch) |
+| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection (flushes delay buffers on switch) |
 | `size` | Size | `10.0 - 100.0 %` | `35.0 %` | Room size scaling factor applied to internal delay lengths; in `CONV` mode it trims the IR length (first `10 - 100 %` of the IR) |
-| `decay` | Decay | `0.05 - 5.00 s` | `0.80 s` | RT60 decay time; in `CONV` mode it applies an exponential fade (RT60 = Decay) to the IR |
+| `decay` | Decay | `0.05 - 10.00 s` | `0.80 s` | RT60 decay time; in `CONV` mode it applies an exponential fade (RT60 = Decay) to the IR |
 | `pdly_sync` | Pre-Delay Sync | `OFF`, `ON` | `OFF` | Switches pre-delay between milliseconds and DAW tempo |
 | `predelay` | Pre-Delay | `0.0 - 100.0 ms` | `10.0 ms` | Delay before input reaches the reverb core (`Pre-Delay Sync` OFF) |
 | `pdly_rate` | Pre-Delay Rate | `1/64` .. `1/4D` | `1/32` | Note value for pre-delay when `Pre-Delay Sync` is `ON` (clamped to `2000 ms` since v1.3.2) |
@@ -121,14 +136,14 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 | `lofi_enabled` | Lo-Fi Feedback | `OFF`, `ON` | `OFF` | Applies sample-rate reduction and bit quantization inside the feedback loop |
 | `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal. At `200 %` with uncorrelated L/R the wet RMS rises by about `+4 dB`; the output limiter (default `ON`, ceiling `-0.2 dBFS`) keeps it below `0 dBFS` |
 | `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/Wet balance |
-| `mod_depth` | Mod Depth | `0.0 - 100.0 %` | `0.0 %` | `MOD` mode only: depth of the 0.3 Hz delay-length modulation (0 to ~8 samples) |
+| `mod_depth` | Mod Depth | `0.0 - 100.0 %` | `0.0 %` | `MOD` mode only: depth of the delay-length modulation (0 to ~8 samples), at the Mod Rate |
 | `shim_amount` | Shimmer Amount | `0.0 - 100.0 %` | `0.0 %` | `SHIMMER` mode only: amount of pitch-shifted signal fed back into the FDN. The effective gain is capped at long decays to keep the feedback loop stable, so the effect is subtler at long Decay values |
 | `shim_interval` | Shimmer Interval | `+12`, `+7`, `+19` | `+12` | `SHIMMER` mode only: pitch shift interval in the feedback path |
 | `ir_select` | Impulse Response | `Room`, `Plate`, `Hall`, `User File` | `Hall` | `CONV` mode only: which impulse response to use. `User File` uses the file loaded with `LOAD IR`; if no file is loaded it falls back to `Hall` |
 | `ir_reverse` | IR Reverse | `OFF`, `ON` | `OFF` | `CONV` mode only: reverses the IR before loading (reversed reverb swell) |
 | `bpm_manual` | Manual BPM | `20.0 - 300.0 BPM` | `120.0 BPM` | BPM used for tempo sync when `Use Host BPM` is off or the DAW gives no BPM |
 | `bpm_host` | Use Host BPM | `OFF`, `ON` | `ON` | Use the DAW playhead BPM when available, otherwise fall back to Manual BPM |
-| `decay_sync` | Decay Sync | `OFF`, `ON` | `OFF` | Decay follows the tempo: `60 / BPM x 10 s` (capped at `5.0 s`) |
+| `decay_sync` | Decay Sync | `OFF`, `ON` | `OFF` | Decay follows the tempo: `60 / BPM x 10 s` (capped at `10.0 s`) |
 | `wet_hpf` | Wet Low Cut | `20 - 1000 Hz` | `20 Hz` | Wet-only high-pass filter cutoff |
 | `wet_lpf` | Wet High Cut | `1000 - 20000 Hz` | `20000 Hz` | Wet-only low-pass filter cutoff |
 | `wet_mid` | Wet Mid 500Hz | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only peaking EQ at `500 Hz` |
@@ -143,6 +158,12 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 | `out_limit` | Out Limiter | `OFF`, `ON` | `ON` | Soft limiter at `-0.2 dBFS` ceiling on the output (v1.4.0) |
 | `er_balance` | ER Balance | `0.0 - 100.0 %` | `50.0 %` | Early / Late balance; `0 %` silences the ERs, `100 %` doubles their level (v1.4.0) |
 | `er_size` | ER Size | `0.5 - 2.0x` | `1.0x` | Scales the four ER tap delays (`5 / 11 / 19 / 29 ms`) (v1.4.0) |
+| `decay_low` | Low Decay | `0.25 - 4.0x` | `1.0x` | Low-band (`<= 200 Hz`) Decay multiplier, FDN cores only (v1.5.0) |
+| `decay_mid` | Mid Decay | `0.25 - 4.0x` | `1.0x` | Mid-band Decay multiplier, FDN cores only (v1.5.0) |
+| `decay_high` | High Decay | `0.25 - 4.0x` | `1.0x` | High-band (`>= 2 kHz`) Decay multiplier, FDN cores only (v1.5.0) |
+| `mod_rate` | Mod Rate | `0.05 - 10.0 Hz` | `0.3 Hz` | `MOD` mode only: LFO rate of the delay-length modulation (v1.5.0) |
+| `diffusion` | Diffusion | `0.0 - 100.0 %` | `100.0 %` | FDN diffusion; `100 %` is the full Hadamard mixing, `0 %` is self-feedback only, FDN cores only (v1.5.0) |
+| `tail_mode` | Tail Mode | `NORMAL`, `REVERSE`, `NONLIN` | `NORMAL` | Wet-envelope tail shape; no lookahead, latency stays 0 (v1.5.0) |
 
 ---
 

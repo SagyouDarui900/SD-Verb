@@ -25,6 +25,11 @@ struct ColorPalette
     juce::Colour textMain;
     juce::Colour textInverted;
     juce::Colour headerBandBg;
+    // v1.5.0: calm neutral grey for auxiliary lines only (scope grid,
+    // dividers, OFF button / combo outlines, unreached knob dots). The
+    // accent is reserved for current values, waveforms and ON buttons,
+    // so the information hierarchy reads at a glance.
+    juce::Colour borderLine;
 };
 
 inline ColorPalette getPalette(ThemeId id) noexcept
@@ -39,7 +44,8 @@ inline ColorPalette getPalette(ThemeId id) noexcept
                 juce::Colour(0xFFFFCC80), // subDecor (opaque light orange)
                 juce::Colour(0xFF3B2E25), // textMain (dark brown)
                 juce::Colour(0xFFFFFFFF), // textInverted (pure white)
-                juce::Colour(0xFF3B2E25)  // headerBandBg (dark brown)
+                juce::Colour(0xFF3B2E25), // headerBandBg (dark brown)
+                juce::Colour(0xFFA6A6A6)  // borderLine (neutral grey)
             };
         case ThemeId::DarkOrange:
             return {
@@ -49,7 +55,8 @@ inline ColorPalette getPalette(ThemeId id) noexcept
                 juce::Colour(0xFF663D00), // subDecor (opaque dark amber)
                 juce::Colour(0xFFF2F3F5), // textMain (off-white)
                 juce::Colour(0xFFFFFFFF), // textInverted
-                juce::Colour(0xFFCC6E00)  // headerBandBg (solid dark orange for white text)
+                juce::Colour(0xFFCC6E00), // headerBandBg (solid dark orange for white text)
+                juce::Colour(0xFF757575)  // borderLine (neutral grey)
             };
         case ThemeId::LightCyan:
             return {
@@ -59,7 +66,8 @@ inline ColorPalette getPalette(ThemeId id) noexcept
                 juce::Colour(0xFF80D8FF),
                 juce::Colour(0xFF1E2A32),
                 juce::Colour(0xFFFFFFFF),
-                juce::Colour(0xFF1E2A32)
+                juce::Colour(0xFF1E2A32),
+                juce::Colour(0xFFA6A6A6)  // borderLine (neutral grey)
             };
         case ThemeId::DarkCyan:
             return {
@@ -69,7 +77,8 @@ inline ColorPalette getPalette(ThemeId id) noexcept
                 juce::Colour(0xFF004C6B),
                 juce::Colour(0xFFEDF2F7),
                 juce::Colour(0xFFFFFFFF),
-                juce::Colour(0xFF0077A8)
+                juce::Colour(0xFF0077A8),
+                juce::Colour(0xFF757575)  // borderLine (neutral grey)
             };
         default:
             return getPalette(ThemeId::LightOrange);
@@ -139,7 +148,7 @@ public:
         setColour(juce::Label::textColourId, palette.textMain);
         setColour(juce::ComboBox::backgroundColourId, palette.baseBg);
         setColour(juce::ComboBox::textColourId, palette.textMain);
-        setColour(juce::ComboBox::outlineColourId, palette.mainAccent);
+        setColour(juce::ComboBox::outlineColourId, palette.borderLine);
         setColour(juce::PopupMenu::backgroundColourId, palette.baseBg);
         setColour(juce::PopupMenu::textColourId, palette.textMain);
         setColour(juce::PopupMenu::highlightedBackgroundColourId, palette.mainAccent);
@@ -172,7 +181,9 @@ public:
             const float dy = cy - std::cos(dotAngle) * dotOrbitR;
 
             const bool reached = (sliderPos + 0.001f) >= t;
-            g.setColour((slider.isEnabled() && reached) ? palette.mainAccent : palette.textMain);
+            // v1.5.0: reached dots keep the accent (current value),
+            // unreached dots use the neutral grey (auxiliary scale)
+            g.setColour((slider.isEnabled() && reached) ? palette.mainAccent : palette.borderLine);
             g.fillEllipse(dx - dotSize * 0.5f, dy - dotSize * 0.5f, dotSize, dotSize);
         }
 
@@ -180,7 +191,9 @@ public:
         {
             juce::Path bgArc;
             bgArc.addCentredArc(cx, cy, arcRadius, arcRadius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
-            g.setColour(palette.subDecor);
+            // v1.5.0: the track is auxiliary, so it uses the neutral
+            // grey; only the value arc keeps the accent
+            g.setColour(palette.borderLine);
             g.strokePath(bgArc, juce::PathStrokeType(thickness, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
         }
 
@@ -236,7 +249,9 @@ public:
         {
             g.setColour(shouldDrawButtonAsHighlighted ? palette.subDecor : palette.baseBg);
             g.fillRoundedRectangle(bounds, corner);
-            g.setColour(palette.mainAccent);
+            // v1.5.0: an OFF button is auxiliary, so its outline is the
+            // neutral grey; ON buttons keep the accent fill
+            g.setColour(palette.borderLine);
             g.drawRoundedRectangle(bounds, corner, 1.5f);
         }
     }
@@ -258,7 +273,9 @@ public:
         const float corner = bounds.getHeight() * 0.5f;
         g.setColour(palette.baseBg);
         g.fillRoundedRectangle(bounds, corner);
-        g.setColour(palette.mainAccent);
+        // v1.5.0: the combo outline is an auxiliary frame (neutral grey);
+        // the dropdown arrow keeps the accent
+        g.setColour(palette.borderLine);
         g.drawRoundedRectangle(bounds, corner, 1.5f);
 
         // Crisp Y2K downward triangle arrow on the right

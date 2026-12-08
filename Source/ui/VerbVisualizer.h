@@ -69,7 +69,8 @@ public:
         const auto guideBounds = bounds.removeFromRight(guideWidth).reduced(6.0f, 6.0f);
 
         // Crisp 1.5px solid divider between Scope and Shape Guide
-        g.setColour(pal.textMain);
+        // v1.5.0: auxiliary divider, so it uses the neutral grey
+        g.setColour(pal.borderLine);
         g.fillRect(guideBounds.getX() - 6.5f, 0.0f, 1.5f, bounds.getHeight());
 
         paintScope(g, scopeBounds, pal);
@@ -82,17 +83,22 @@ private:
         if (area.getWidth() <= 4.0f || area.getHeight() <= 4.0f)
             return;
 
-        // Top capsule header badge: ENVELOPE SCOPE (1.28s)
-        // (Right side of top bar is reserved for the preset selector ComboBox in PluginEditor)
+        // Top capsule header badge: ENVELOPE SCOPE
+        // v1.5.0: narrowed from 182 px to 120 px (the "(1.28s)" window
+        // length moved to a tiny caption inside the plot, top right),
+        // so the badge no longer collides with MIX LOCK / A / B /
+        // preset in the editor's header row. Below 120 px the badge
+        // shrinks proportionally (the editor's layout uses the same
+        // formula) and the font scales with it.
         const float badgeH = 17.0f;
-        const float badgeW = juce::jmin(182.0f, area.getWidth());
+        const float badgeW = juce::jmin(120.0f, area.getWidth() * 0.32f);
         const auto badgeRect = juce::Rectangle<float>(area.getX(), area.getY(), badgeW, badgeH);
         g.setColour(pal.mainAccent);
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
         g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(9.8f));
-        g.drawFittedText("ENVELOPE SCOPE (1.28s)", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
+        g.setFont(lookAndFeel.getHeavyFontOptions(9.8f * juce::jmin(1.0f, badgeW / 120.0f)));
+        g.drawFittedText("ENVELOPE SCOPE", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
         // Reserve left gutter for dB scale labels and top padding below header badge
@@ -101,8 +107,10 @@ private:
         if (plotArea.getWidth() <= 4.0f || plotArea.getHeight() <= 4.0f)
             return;
 
-        // Solid opaque grid lines (0 dB, -24 dB, -48 dB)
-        g.setColour(pal.subDecor);
+        // Solid grid lines (0 dB, -24 dB, -48 dB)
+        // v1.5.0: auxiliary scale lines use the neutral grey; the
+        // accent is reserved for the waveform and the duck bar
+        g.setColour(pal.borderLine);
         const float y0db  = plotArea.getY();
         const float y24db = plotArea.getY() + plotArea.getHeight() * 0.4f;
         const float y48db = plotArea.getY() + plotArea.getHeight() * 0.8f;
@@ -189,6 +197,14 @@ private:
             g.setColour(pal.textMain);
             g.drawDashedLine(juce::Line<float>(plotArea.getX(), threshY, plotArea.getRight(), threshY), dashes, 2, 1.2f);
         }
+
+        // v1.5.0: scope window length, moved out of the header badge.
+        // Tiny neutral-grey caption at the top right inside the plot,
+        // drawn last so it stays readable over the waveform.
+        g.setColour(pal.borderLine);
+        g.setFont(lookAndFeel.getNumericFontOptions(8.5f));
+        g.drawText("(1.28s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f, plotArea.getY() + 1.0f, 42.0f, 10.0f),
+                   juce::Justification::centredRight, false);
     }
 
     void paintShapeGuide(juce::Graphics& g, const juce::Rectangle<float>& area, const ColorPalette& pal)
@@ -261,7 +277,7 @@ private:
         const float maxHalfW = (widthBarArea.getWidth() - 28.0f) * 0.5f;
         const float curHalfW = maxHalfW * juce::jlimit(0.0f, 1.0f, cachedWidthPercent / 200.0f);
 
-        g.setColour(pal.subDecor);
+        g.setColour(pal.borderLine);
         g.drawLine(midX - maxHalfW, midY, midX + maxHalfW, midY, 2.0f);
 
         g.setColour(pal.mainAccent);
@@ -285,7 +301,10 @@ private:
         const auto area = bounds.withWidth(guideWidth).withX(bounds.getRight() - guideWidth)
                                 .reduced(8.0f, 24.0f)
                                 .withTrimmedTop(2.0f)
-                                .withTrimmedBottom(6.0f)
+                                // v1.5.0: 16 px (was 6 px) between the graph
+                                // area and the L/R bar, so the vertical
+                                // axis bottom no longer crowds the bar
+                                .withTrimmedBottom(16.0f)
                                 .withTrimmedRight(16.0f);
 
         if (area.getWidth() <= 4.0f || area.getHeight() <= 4.0f)

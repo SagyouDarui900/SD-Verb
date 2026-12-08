@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDVerb VERSION 1.4.0)
+project(SDVerb VERSION 1.5.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,6 +88,7 @@ sdverb_add_dsp_test(V130FeaturesTest Tests/V130FeaturesTest.cpp)
 sdverb_add_dsp_test(V131PerfTest Tests/V131PerfTest.cpp)
 sdverb_add_dsp_test(V132FixesTest Tests/V132FixesTest.cpp)
 sdverb_add_dsp_test(V140Light4Test Tests/V140Light4Test.cpp)
+sdverb_add_dsp_test(V150FeaturesTest Tests/V150FeaturesTest.cpp)
 
 # ------------------------------------------------------------------------------
 # Processor Test (full SDVerbAudioProcessor end-to-end verification)
@@ -126,3 +127,38 @@ target_link_libraries(ProcessorTest
 
 
 add_test(NAME ProcessorTest COMMAND ProcessorTest)
+
+# ER BAL 5.0% reproduction investigation (user report 2026-12-08)
+juce_add_console_app(ErBalReproTest PRODUCT_NAME "SDVerb_ErBalReproTest")
+
+target_sources(ErBalReproTest PRIVATE
+    Tests/ErBalReproTest.cpp
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+)
+
+target_include_directories(ErBalReproTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_compile_definitions(ErBalReproTest PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JucePlugin_Name="SD-Verb"
+)
+
+target_link_libraries(ErBalReproTest
+    PRIVATE
+        SDVerb_Assets
+        juce::juce_audio_utils
+        juce::juce_audio_formats
+        juce::juce_dsp
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+add_test(NAME ErBalReproTest COMMAND ErBalReproTest)

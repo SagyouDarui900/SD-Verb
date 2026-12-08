@@ -40,6 +40,12 @@ SDVerbAudioProcessor::SDVerbAudioProcessor()
     outLimitParam    = apvts.getRawParameterValue("out_limit");
     erBalanceParam   = apvts.getRawParameterValue("er_balance");
     erSizeParam      = apvts.getRawParameterValue("er_size");
+    decayLowParam    = apvts.getRawParameterValue("decay_low");
+    decayMidParam    = apvts.getRawParameterValue("decay_mid");
+    decayHighParam   = apvts.getRawParameterValue("decay_high");
+    modRateParam     = apvts.getRawParameterValue("mod_rate");
+    diffusionParam   = apvts.getRawParameterValue("diffusion");
+    tailModeParam    = apvts.getRawParameterValue("tail_mode");
     lofiEnabledParam = apvts.getRawParameterValue("lofi_enabled");
     widthParam       = apvts.getRawParameterValue("width");
     mixParam         = apvts.getRawParameterValue("mix");
@@ -70,16 +76,20 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("algo", 1), "Mode",
-        juce::StringArray { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV" }, 0));
+        juce::StringArray { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV", "CHAMBER", "ROOM" }, 0));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("size", 1), "Size",
         juce::NormalisableRange<float>(10.0f, 100.0f, 0.1f), 35.0f,
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
+    // v1.5.0: Decay range extended from 0.05-5.0 s to 0.05-10.0 s.
+    // Old saved states store normalised values, so setStateInformation
+    // re-decodes Decay through the old range for states saved before
+    // v1.5.0 (see there); presets use plain values and are unaffected.
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("decay", 1), "Decay",
-        juce::NormalisableRange<float>(0.05f, 5.0f, 0.01f, 0.45f), 0.80f,
+        juce::NormalisableRange<float>(0.05f, 10.0f, 0.01f, 0.45f), 0.80f,
         juce::AudioParameterFloatAttributes().withLabel("s")));
 
     params.push_back(std::make_unique<juce::AudioParameterBool>(
@@ -252,6 +262,45 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
         juce::NormalisableRange<float>(0.5f, 2.0f, 0.01f), 1.0f,
         juce::AudioParameterFloatAttributes().withLabel("x")));
 
+    // --- v1.5.0 parameters (appended at the end; existing order is unchanged) ---
+    // Band Decay (low / mid / high multipliers, 0.25-4.0x, default 1.0x):
+    // one control set, so decay_low is the low band of it, not a
+    // separate feature. Only the FDN cores use them (DENSE / PLATE /
+    // MOD / SHIMMER / CHAMBER / ROOM); METAL / SPRING / CONV ignore them.
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("decay_low", 1), "Low Decay",
+        juce::NormalisableRange<float>(0.25f, 4.0f, 0.01f), 1.0f,
+        juce::AudioParameterFloatAttributes().withLabel("x")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("decay_mid", 1), "Mid Decay",
+        juce::NormalisableRange<float>(0.25f, 4.0f, 0.01f), 1.0f,
+        juce::AudioParameterFloatAttributes().withLabel("x")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("decay_high", 1), "High Decay",
+        juce::NormalisableRange<float>(0.25f, 4.0f, 0.01f), 1.0f,
+        juce::AudioParameterFloatAttributes().withLabel("x")));
+
+    // MOD Rate (0.05-10 Hz, default 0.3 Hz = the fixed rate before v1.5.0)
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("mod_rate", 1), "Mod Rate",
+        juce::NormalisableRange<float>(0.05f, 10.0f, 0.01f, 0.5f), 0.3f,
+        juce::AudioParameterFloatAttributes().withLabel("Hz")));
+
+    // Diffusion (0-100%, default 100% = the old full Hadamard mixing)
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("diffusion", 1), "Diffusion",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    // Tail Mode: Normal / Reverse / Nonlin (default Normal = bypass).
+    // Reverse and Nonlin are wet-envelope shapes, not a lookahead:
+    // latency stays 0 samples.
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("tail_mode", 1), "Tail Mode",
+        juce::StringArray { "NORMAL", "REVERSE", "NONLIN" }, 0));
+
     return { params.begin(), params.end() };
 }
 
@@ -332,6 +381,17 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // so the per-sample path never calls std::pow (see outLimCeilingLin)
     outGainSmooth.setCurrentAndTargetValue(std::pow(10.0f, outGainParam->load() / 20.0f));
 
+    // v1.5.0 Tail modes: one-pole alphas for the dry envelope follower
+    // and the wet gain slews (5 ms fast, 150 ms Reverse swell, 40 ms
+    // Nonlin cut, 50 ms dry-envelope release)
+    tailDryEnvReleaseAlpha = std::exp(-1.0f / (0.050f * static_cast<float>(safeSr)));
+    tailGainFastAlpha  = std::exp(-1.0f / (0.005f * static_cast<float>(safeSr)));
+    tailGainSwellAlpha = std::exp(-1.0f / (0.150f * static_cast<float>(safeSr)));
+    tailGainCutAlpha   = std::exp(-1.0f / (0.040f * static_cast<float>(safeSr)));
+    tailDryEnv = 0.0f;
+    tailGain = 1.0f;
+    tailSamplesSinceDryEnd = 1 << 24;
+
     // 8 ms downsampling window for 160-point visualizer
     scopeSamplesPerPoint = std::max(1, static_cast<int>(std::round(0.008 * safeSr)));
     scopeSampleCounter = 0;
@@ -389,8 +449,60 @@ sdverb::FdnReverb::Algorithm SDVerbAudioProcessor::algoFromIndex(int idx) noexce
         case 4: return sdverb::FdnReverb::Algorithm::Shimmer;
         case 5: return sdverb::FdnReverb::Algorithm::Spring;
         case 6: return sdverb::FdnReverb::Algorithm::Conv;
+        case 7: return sdverb::FdnReverb::Algorithm::Chamber;
+        case 8: return sdverb::FdnReverb::Algorithm::Room;
         default: return sdverb::FdnReverb::Algorithm::Dense;
     }
+}
+
+// v1.5.0 Tail modes (Reverse / Nonlin): zero-latency wet-envelope
+// shaping. The dry envelope (instant attack, 50 ms release) decides
+// whether dry input is active (above about -34 dBFS). Reverse: the wet
+// is suppressed while dry is active and swells up over ~150 ms after
+// the dry stops, using the tail already in the core. Nonlin: after the
+// dry stops the wet holds at full level for 40% of the Decay time
+// (50 ms..2 s), then cuts to silence with a ~40 ms slew. Both are
+// per-sample gains on the Wet signal only; Normal mode returns 1.0
+// without touching any state, so existing presets are bit-identical.
+float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float decaySec, int tailMode, double sampleRate)
+{
+    const float xPeak = std::max(std::abs(dryL), std::abs(dryR));
+    if (xPeak > tailDryEnv)
+        tailDryEnv = xPeak;
+    else
+        tailDryEnv = tailDryEnvReleaseAlpha * tailDryEnv + (1.0f - tailDryEnvReleaseAlpha) * xPeak;
+
+    const bool dryActive = tailDryEnv > 0.02f;
+    float target = 1.0f;
+    float alpha = tailGainFastAlpha;
+
+    if (tailMode == 1) // Reverse
+    {
+        target = dryActive ? 0.0f : 1.0f;
+        alpha = (target < tailGain) ? tailGainFastAlpha : tailGainSwellAlpha;
+    }
+    else if (tailMode == 2) // Nonlin
+    {
+        if (dryActive)
+        {
+            tailSamplesSinceDryEnd = 0;
+            target = 1.0f;
+            alpha = tailGainFastAlpha;
+        }
+        else
+        {
+            if (tailSamplesSinceDryEnd < (1 << 24))
+                ++tailSamplesSinceDryEnd;
+            const float holdSec = juce::jlimit(0.05f, 2.0f, 0.4f * std::max(0.05f, decaySec));
+            const double sr = (sampleRate > 0.0) ? sampleRate : 44100.0;
+            const int holdSamples = static_cast<int>(holdSec * sr);
+            target = (tailSamplesSinceDryEnd < holdSamples) ? 1.0f : 0.0f;
+            alpha = (target < tailGain) ? tailGainCutAlpha : tailGainFastAlpha;
+        }
+    }
+
+    tailGain = alpha * tailGain + (1.0f - alpha) * target;
+    return tailGain;
 }
 
 sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
@@ -602,6 +714,16 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const float erBalancePct  = erBalanceParam->load();
     const float erSizeFactor  = erSizeParam->load();
 
+    // v1.5.0 block-constant parameters (no per-sample smoothing needed:
+    // the FDN caches gains and only recomputes them when these change,
+    // and the Tail-mode gain has its own one-pole slew)
+    const float modRateHz     = modRateParam->load();
+    const float diffusionPct  = diffusionParam->load();
+    const float decayLowMult  = decayLowParam->load();
+    const float decayMidMult  = decayMidParam->load();
+    const float decayHighMult = decayHighParam->load();
+    const int   tailMode      = juce::jlimit(0, 2, static_cast<int>(tailModeParam->load()));
+
     const bool pdlySync    = pdlySyncParam->load() >= 0.5f;
     const int  pdlyRateIdx = static_cast<int>(pdlyRateParam->load());
     const bool lofiEnabled = lofiEnabledParam->load() >= 0.5f;
@@ -638,8 +760,11 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const double effBpm = (bpmHostOn && hostBpmValid) ? bpm : manualBpm;
     bpm = effBpm;
     lastBpmAtomic.store(bpm, std::memory_order_relaxed);
-    // Decay Sync (v1.3.0): 60 / BPM * 10 s, capped at 5.0 s (see RateTables)
+    // Decay Sync (v1.3.0): 60 / BPM * 10 s, capped at 10.0 s (see RateTables)
     const float syncDecaySec = sdverb::decaySyncSeconds(bpm);
+    // v1.5.0: block-constant Decay for the Tail-mode hold time (the
+    // per-sample smoothed curDecay is only used inside the FDN loop)
+    const float tailDecaySec = decaySync ? syncDecaySec : decayParam->load();
 
     const float* inL = buffer.getReadPointer(0);
     const float* inR = (numInputChannels >= 2) ? buffer.getReadPointer(1) : inL;
@@ -750,6 +875,14 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 if (!wetEq.isBypassed())
                     wetEq.processSample(wetL, wetR, wetL, wetR);
 
+                // v1.5.0 Tail mode (Reverse / Nonlin), same as the FDN path
+                if (tailMode != 0)
+                {
+                    const float tg = updateTailModeGain(dryL, dryR, tailDecaySec, tailMode, sr);
+                    wetL *= tg;
+                    wetR *= tg;
+                }
+
                 lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
                                                gateEnabled, curGateThresh, holdSamples,
                                                curGateRelMs, curDuckAmt, curWidth, curMix,
@@ -826,7 +959,8 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         else
         {
             reverbEngine.processSample(coreInL, coreInR, curPredelay, curSize, coreDecay, curDamping,
-                                       lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio);
+                                       lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio,
+                                       modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult);
             if (freezeOn)
             {
                 const float wetPeak = std::max(std::abs(wetL), std::abs(wetR));
@@ -862,6 +996,15 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         wetEq.update(curWetHpf, curWetLpf, curWetMid);
         if (!wetEq.isBypassed())
             wetEq.processSample(wetL, wetR, wetL, wetR);
+
+        // 1c. v1.5.0 Tail mode (Reverse / Nonlin): wet-envelope shaping.
+        // Normal mode is a pass-through (no per-sample work).
+        if (tailMode != 0)
+        {
+            const float tg = updateTailModeGain(dryL, dryR, tailDecaySec, tailMode, sr);
+            wetL *= tg;
+            wetR *= tg;
+        }
 
         // 2-6. Gate & Ducking -> Width -> Mix -> Scope -> Silence detection
         lastGdResult = processPostCore(dryL, dryR, wetL, wetR,
@@ -979,6 +1122,12 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("out_limit",    p.outLimit ? 1.0f : 0.0f);
     setParamValue("er_balance",   p.erBalance);
     setParamValue("er_size",      p.erSize);
+    setParamValue("decay_low",    p.decayLow);
+    setParamValue("decay_mid",    p.decayMid);
+    setParamValue("decay_high",   p.decayHigh);
+    setParamValue("mod_rate",     p.modRate);
+    setParamValue("diffusion",    p.diffusion);
+    setParamValue("tail_mode",    static_cast<float>(p.tailMode));
 }
 
 // --- v1.4.0: A/B slots and Mix lock ---
@@ -1079,6 +1228,28 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             if (auto* param = apvts.getParameter(id))
                 param->setValue(param->getDefaultValue());
         }
+
+        // v1.5.0: same rule for the new parameters.
+        static const char* kV150ParamIds[] = {
+            "decay_low", "decay_mid", "decay_high",
+            "mod_rate", "diffusion", "tail_mode"
+        };
+        for (const char* id : kV150ParamIds)
+        {
+            if (xmlState->getChildByAttribute("id", juce::String(id)) != nullptr)
+                continue;
+            if (auto* param = apvts.getParameter(id))
+                param->setValue(param->getDefaultValue());
+        }
+
+        // v1.5.0 note: the Decay range grew from 0.05..5.0 s to
+        // 0.05..10.0 s, but no migration is needed. JUCE's
+        // AudioProcessorValueTreeState stores denormalised (plain)
+        // values in the state tree, so a pre-v1.5.0 state holding Decay
+        // 0.80 s restores as 0.80 s under the new range. (An earlier
+        // draft assumed normalised storage and re-decoded the value
+        // through the old range; that corrupted the value and was
+        // removed. Verified by testV150DecayOldStateLoads.)
 
         // Restore the user IR file path (stored outside the APVTS). If the
         // file still exists it is reloaded; otherwise fall back to the

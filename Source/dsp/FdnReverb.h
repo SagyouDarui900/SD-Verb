@@ -478,6 +478,16 @@ private:
  *   Mode 5 (SPRING):  4-parallel Comb + 4-series dispersive Allpass per channel (modulated)
  *   Mode 6 (CONV):    marker only — the FDN core is bypassed, the processor runs
  *                      juce::dsp::Convolution instead
+ *   Mode 7 (CHAMBER): 8ch Hadamard FDN with a shorter, more closely spaced
+ *                      delay table than DENSE (denser, shorter chamber tail)
+ *   Mode 8 (ROOM):    8ch Hadamard FDN with a much shorter delay table
+ *                      (small-room early reflections, short tail)
+ * v1.5.0: the FDN cores (DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM)
+ * share one processFdn with three new controls: MOD rate (was a fixed
+ * 0.3 Hz), Diffusion (Hadamard mixing amount, 100% = the old behaviour)
+ * and per-band Decay multipliers (low <= 200 Hz, mid, high >= 2 kHz).
+ * METAL / SPRING / CONV do not use Diffusion or band Decay (documented
+ * in the README): their feedback structures have no FDN mixing stage.
  * Includes Pre-Delay and 2nd-order Butterworth Input HPF/LPF.
  */
 class FdnReverb
@@ -491,7 +501,9 @@ public:
         Mod = 3,
         Shimmer = 4,
         Spring = 5,
-        Conv = 6
+        Conv = 6,
+        Chamber = 7,
+        Room = 8
     };
 
     static constexpr double kMaxSupportedSampleRate = 192000.0;
@@ -514,6 +526,20 @@ public:
     // shorter and more closely spaced than DENSE -> faster build-up, brighter tail
     static constexpr std::array<int, 8> kPlateBaseDelays = {
         613, 719, 839, 977, 1103, 1277, 1451, 1627
+    };
+
+    // 44.1 kHz base delay lengths for CHAMBER (8ch FDN): shorter and
+    // more closely spaced than DENSE -> denser build-up, shorter tail.
+    static constexpr std::array<int, 8> kChamberBaseDelays = {
+        911, 1031, 1163, 1301, 1451, 1607, 1783, 1949
+    };
+
+    // 44.1 kHz base delay lengths for ROOM (8ch FDN): much shorter than
+    // DENSE -> small-room early reflections, short tail. The longest
+    // line (1031) is still above the shortest DENSE line, so the room
+    // keeps some body instead of collapsing to a slapback.
+    static constexpr std::array<int, 8> kRoomBaseDelays = {
+        389, 449, 521, 613, 701, 809, 919, 1031
     };
 
     // 44.1 kHz base delay lengths for METAL (4 Comb + 2 Allpass)
@@ -539,9 +565,25 @@ public:
     static constexpr float kSpringModDepthSamples = 3.0f;
     static constexpr float kSpringModRateHz = 0.4f;
 
-    // MOD: delay modulation rate is fixed, depth comes from the parameter
+    // MOD: delay modulation rate, now a parameter (v1.5.0 `mod_rate`,
+    // 0.05-10 Hz). kModRateHz is the default, i.e. the fixed rate used
+    // before v1.5.0. Depth comes from the parameter.
     static constexpr float kModRateHz = 0.3f;
     static constexpr float kModMaxDepthSamples = 8.0f;
+
+    // v1.5.0 band Decay: crossover frequencies for the per-line band
+    // split in the FDN feedback loop. Low is <= 200 Hz, high is
+    // >= 2 kHz, mid is the residual (input - low - high), so the three
+    // bands sum to the input exactly.
+    static constexpr float kBandLowCutoffHz = 200.0f;
+    static constexpr float kBandHighCutoffHz = 2000.0f;
+    // v1.5.0 band Decay: the per-band feedback gain is clamped so the
+    // effective loop gain of any line never exceeds this (the nominal
+    // feedback gain is already below 1; without the clamp a 4x low
+    // multiplier at a 10 s decay would push the loop gain above 1 and
+    // the FDN would run away). At a 0.8 s decay the clamp only bites
+    // above ~3.9x, so the full 0.25-4.0x range is usable at short decays.
+    static constexpr float kBandMaxLoopGain = 0.995f;
 
     // SHIMMER: modulated-delay pitch shifter in the feedback path.
     // The parameter maps 0-100% to a gain of 0..kShimMaxFeedbackGain, but the
@@ -624,6 +666,19 @@ public:
         lastSpringSizeFactor = -1.0f;
         lastSpringDecaySec = -1.0f;
 
+        // v1.5.0 band Decay: per-line crossover filters. Coefficients
+        // depend only on the sample rate (fixed 200 Hz / 2 kHz), so
+        // they are set once here, never on the audio thread.
+        for (int i = 0; i < 8; ++i)
+        {
+            bandLp[static_cast<size_t>(i)].setLowPass(sampleRate, kBandLowCutoffHz);
+            bandHp[static_cast<size_t>(i)].setHighPass(sampleRate, kBandHighCutoffHz);
+        }
+        lastBandLowMult = 1.0f;
+        lastBandMidMult = 1.0f;
+        lastBandHighMult = 1.0f;
+        bandActive = false;
+
         lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
 
         reset();
@@ -679,6 +734,17 @@ public:
         lofiHoldSpringL.fill(0.0f);
         lofiHoldSpringR.fill(0.0f);
 
+        // v1.5.0 band Decay state
+        for (int i = 0; i < 8; ++i)
+        {
+            bandLp[static_cast<size_t>(i)].reset();
+            bandHp[static_cast<size_t>(i)].reset();
+        }
+        lastBandLowMult = 1.0f;
+        lastBandMidMult = 1.0f;
+        lastBandHighMult = 1.0f;
+        bandActive = false;
+
         // v1.3.1 fast-path state
         lastFdnOutPeak = 0.0f;
         lastMetalOutPeak = 0.0f;
@@ -711,6 +777,8 @@ public:
     {
         for (auto& d : fdnDelays) d.reset();
         for (auto& f : fdnDamp) f.reset();
+        for (auto& f : bandLp) f.reset();
+        for (auto& f : bandHp) f.reset();
         shimDelayL.reset();
         shimDelayR.reset();
         shimFbL = 0.0f;
@@ -806,6 +874,12 @@ public:
      * Outputs pure Wet stereo signal in (outL, outR).
      * modDepthPercent / shimAmountPercent / shimRatio are only used by MOD and
      * SHIMMER; the defaults (0) make MOD and SHIMMER behave like DENSE.
+     * v1.5.0: modRateHz (MOD LFO rate, default 0.3 Hz = the old fixed rate),
+     * diffusionPercent (FDN mixing amount, default 100% = the old behaviour)
+     * and decayLow/Mid/HighMult (per-band Decay multipliers, default 1.0 =
+     * the old behaviour) are only used by the FDN cores; METAL / SPRING /
+     * CONV ignore them. All five default to the pre-v1.5.0 behaviour, so
+     * existing callers and tests keep compiling and sounding the same.
      * CONV outputs silence here: the processor handles convolution separately.
      */
     SDVERB_FORCE_INLINE void processSample(float inL, float inR,
@@ -815,7 +889,12 @@ public:
                               float& outL, float& outR,
                               float modDepthPercent = 0.0f,
                               float shimAmountPercent = 0.0f,
-                              float shimRatio = 2.0f) noexcept
+                              float shimRatio = 2.0f,
+                              float modRateHz = kModRateHz,
+                              float diffusionPercent = 100.0f,
+                              float decayLowMult = 1.0f,
+                              float decayMidMult = 1.0f,
+                              float decayHighMult = 1.0f) noexcept
     {
         float filtL = 0.0f, filtR = 0.0f;
         processInputStage(inL, inR, preDelayMs, filtL, filtR);
@@ -830,23 +909,37 @@ public:
         {
             case Algorithm::Dense:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
-                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR);
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
             case Algorithm::Plate:
                 processFdn(filtL, filtR, kPlateBaseDelays, sizeFactor, safeDecay,
-                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR);
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
             case Algorithm::Mod:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled,
                            std::clamp(modDepthPercent * 0.01f, 0.0f, 1.0f) * kModMaxDepthSamples,
-                           0.0f, 2.0f, outL, outR);
+                           0.0f, 2.0f, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
             case Algorithm::Shimmer:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f,
                            std::clamp(shimAmountPercent * 0.01f, 0.0f, 1.0f) * kShimMaxFeedbackGain,
-                           shimRatio, outL, outR);
+                           shimRatio, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                break;
+            case Algorithm::Chamber:
+                processFdn(filtL, filtR, kChamberBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                break;
+            case Algorithm::Room:
+                processFdn(filtL, filtR, kRoomBaseDelays, sizeFactor, safeDecay,
+                           dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
             case Algorithm::Metal:
                 processMetal(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
@@ -869,20 +962,68 @@ private:
         return std::pow(10.0f, -3.0f * tau / decaySec);
     }
 
+    // 8-point Fast Walsh-Hadamard Transform, in place (shared by the
+    // output mix and the v1.5.0 band-weighted feedback mix).
+    static SDVERB_FORCE_INLINE void fwht8(std::array<float, 8>& h) noexcept
+    {
+        // Stage 1 (stride 1)
+        for (int i = 0; i < 8; i += 2)
+        {
+            const float a = h[static_cast<size_t>(i)];
+            const float b = h[static_cast<size_t>(i + 1)];
+            h[static_cast<size_t>(i)] = a + b;
+            h[static_cast<size_t>(i + 1)] = a - b;
+        }
+        // Stage 2 (stride 2)
+        for (int i = 0; i < 8; i += 4)
+        {
+            for (int j = 0; j < 2; ++j)
+            {
+                const float a = h[static_cast<size_t>(i + j)];
+                const float b = h[static_cast<size_t>(i + j + 2)];
+                h[static_cast<size_t>(i + j)] = a + b;
+                h[static_cast<size_t>(i + j + 2)] = a - b;
+            }
+        }
+        // Stage 3 (stride 4)
+        for (int j = 0; j < 4; ++j)
+        {
+            const float a = h[static_cast<size_t>(j)];
+            const float b = h[static_cast<size_t>(j + 4)];
+            h[static_cast<size_t>(j)] = a + b;
+            h[static_cast<size_t>(j + 4)] = a - b;
+        }
+    }
+
     /**
-     * 8ch Hadamard FDN shared by DENSE / PLATE / MOD / SHIMMER.
-     * baseDelays selects the delay table (DENSE or PLATE).
-     * modDepthSamples > 0 modulates each line's read position with a 0.3 Hz LFO
-     * (MOD; phases are spread by the golden angle).
+     * 8ch Hadamard FDN shared by DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM.
+     * baseDelays selects the delay table (DENSE, PLATE, CHAMBER or ROOM).
+     * modDepthSamples > 0 modulates each line's read position with an LFO
+     * (MOD; phases are spread by the golden angle, rate is modRateHz).
      * shimGain > 0 feeds the pitch-shifted wet output back into the network
      * (SHIMMER; shimRatio is the pitch ratio, e.g. 2.0 for +12 semitones).
+     * v1.5.0: diffusionPercent blends the Hadamard-mixed feedback with
+     * each line's own output (100% = the old full mixing, 0% = self
+     * feedback only, less diffuse). decayLow/Mid/HighMult scale the
+     * feedback gain per band (low <= 200 Hz, mid, high >= 2 kHz): the
+     * line output is split into three bands, each band's feedback gain
+     * is recomputed from decaySec * mult, and the ratio to the nominal
+     * gain is clamped so the effective loop gain never exceeds
+     * kBandMaxLoopGain. The split applies to the feedback only, never
+     * to the output: at the defaults (all mults 1.0) the band path is
+     * skipped entirely and the output is bit-identical to before.
      */
     SDVERB_FORCE_INLINE void processFdn(float inL, float inR,
                            const std::array<int, 8>& baseDelays,
                            float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                            bool lofiEnabled,
                            float modDepthSamples, float shimGain, float shimRatio,
-                           float& outL, float& outR) noexcept
+                           float& outL, float& outR,
+                           float modRateHz = kModRateHz,
+                           float diffusionPercent = 100.0f,
+                           float decayLowMult = 1.0f,
+                           float decayMidMult = 1.0f,
+                           float decayHighMult = 1.0f) noexcept
     {
         // v1.3.1 tail-silence fast path: the core is skipped only after
         // the input has been silent AND the observed output stayed below
@@ -911,18 +1052,55 @@ private:
             return;
         }
 
+        const float safeModRateHz = std::clamp(modRateHz, 0.05f, 10.0f);
+        const float safeDiffusion = std::clamp(diffusionPercent * 0.01f, 0.0f, 1.0f);
+        const float safeLowMult  = std::clamp(decayLowMult, 0.25f, 4.0f);
+        const float safeMidMult  = std::clamp(decayMidMult, 0.25f, 4.0f);
+        const float safeHighMult = std::clamp(decayHighMult, 0.25f, 4.0f);
+        const bool wantBandActive = (std::abs(safeLowMult - 1.0f) > 1.0e-4f
+                                     || std::abs(safeMidMult - 1.0f) > 1.0e-4f
+                                     || std::abs(safeHighMult - 1.0f) > 1.0e-4f);
+
         if (std::abs(sizeFactor - lastFdnSizeFactor) > 1.0e-5f
             || std::abs(decaySec - lastFdnDecaySec) > 1.0e-5f
-            || cachedFdnTable != &baseDelays)
+            || cachedFdnTable != &baseDelays
+            || std::abs(safeLowMult - lastBandLowMult) > 1.0e-4f
+            || std::abs(safeMidMult - lastBandMidMult) > 1.0e-4f
+            || std::abs(safeHighMult - lastBandHighMult) > 1.0e-4f)
         {
             lastFdnSizeFactor = sizeFactor;
             lastFdnDecaySec = decaySec;
             cachedFdnTable = &baseDelays;
+            lastBandLowMult = safeLowMult;
+            lastBandMidMult = safeMidMult;
+            lastBandHighMult = safeHighMult;
+            // Turning the band path on after it was off: the crossover
+            // filters were not fed while off, so their state is stale.
+            // Reset them once so the first fed samples start clean.
+            if (wantBandActive && !bandActive)
+            {
+                for (int i = 0; i < 8; ++i)
+                {
+                    bandLp[static_cast<size_t>(i)].reset();
+                    bandHp[static_cast<size_t>(i)].reset();
+                }
+            }
+            bandActive = wantBandActive;
             for (int i = 0; i < 8; ++i)
             {
                 const float len = std::max(1.0f, static_cast<float>(baseDelays[static_cast<size_t>(i)]) * srRatio * sizeFactor);
                 cachedFdnLen[static_cast<size_t>(i)] = len;
-                cachedFdnG[static_cast<size_t>(i)] = computeFeedbackGain(len, decaySec);
+                const float g = computeFeedbackGain(len, decaySec);
+                cachedFdnG[static_cast<size_t>(i)] = g;
+                // Per-band feedback-gain ratio to the nominal gain. The
+                // ratio is the multiplier that turns the nominal RT60
+                // into decaySec * mult for that band; it is clamped so
+                // the effective loop gain (g * ratio) never exceeds
+                // kBandMaxLoopGain. At mult 1.0 the ratio is exactly 1.
+                const float clampRatio = kBandMaxLoopGain / std::max(g, 1.0e-6f);
+                cachedBandSLow[static_cast<size_t>(i)]  = std::min(computeFeedbackGain(len, decaySec * safeLowMult) / g, clampRatio);
+                cachedBandSMid[static_cast<size_t>(i)]  = std::min(computeFeedbackGain(len, decaySec * safeMidMult) / g, clampRatio);
+                cachedBandSHigh[static_cast<size_t>(i)] = std::min(computeFeedbackGain(len, decaySec * safeHighMult) / g, clampRatio);
             }
             // Longest line (plus guard) for the v1.3.1 fast path: the
             // silent run must outlast it before the core may be skipped.
@@ -934,7 +1112,7 @@ private:
 
         if (modDepthSamples > 0.0f)
         {
-            const float phaseStep = 2.0f * 3.14159265358979323846f * kModRateHz / static_cast<float>(sampleRate);
+            const float phaseStep = 2.0f * 3.14159265358979323846f * safeModRateHz / static_cast<float>(sampleRate);
             for (int i = 0; i < 8; ++i)
             {
                 modPhase[static_cast<size_t>(i)] += phaseStep;
@@ -994,32 +1172,31 @@ private:
 
         // 8-point Fast Walsh-Hadamard Transform (FWHT)
         std::array<float, 8> h = dOut;
-        // Stage 1 (stride 1)
-        for (int i = 0; i < 8; i += 2)
+        fwht8(h);
+
+        // v1.5.0: band-weighted feedback vector. The output above uses
+        // h (from the unweighted line outputs); the feedback below uses
+        // hFb, which is h itself when the band path is off and Diffusion
+        // is 100% — in that case the push loop is bit-identical to the
+        // old code. When the band path is on, the line outputs are split
+        // into low / mid / high and weighted by the per-band ratios
+        // before mixing, so each band decays with its own RT60.
+        std::array<float, 8> hFb = h;
+        std::array<float, 8> dOutBand = dOut;
+        if (bandActive)
         {
-            const float a = h[static_cast<size_t>(i)];
-            const float b = h[static_cast<size_t>(i + 1)];
-            h[static_cast<size_t>(i)] = a + b;
-            h[static_cast<size_t>(i + 1)] = a - b;
-        }
-        // Stage 2 (stride 2)
-        for (int i = 0; i < 8; i += 4)
-        {
-            for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 8; ++i)
             {
-                const float a = h[static_cast<size_t>(i + j)];
-                const float b = h[static_cast<size_t>(i + j + 2)];
-                h[static_cast<size_t>(i + j)] = a + b;
-                h[static_cast<size_t>(i + j + 2)] = a - b;
+                const float x = dOut[static_cast<size_t>(i)];
+                const float low = bandLp[static_cast<size_t>(i)].process(x);
+                const float high = bandHp[static_cast<size_t>(i)].process(x);
+                const float mid = x - low - high;
+                dOutBand[static_cast<size_t>(i)] = cachedBandSLow[static_cast<size_t>(i)] * low
+                                                  + cachedBandSMid[static_cast<size_t>(i)] * mid
+                                                  + cachedBandSHigh[static_cast<size_t>(i)] * high;
             }
-        }
-        // Stage 3 (stride 4)
-        for (int j = 0; j < 4; ++j)
-        {
-            const float a = h[static_cast<size_t>(j)];
-            const float b = h[static_cast<size_t>(j + 4)];
-            h[static_cast<size_t>(j)] = a + b;
-            h[static_cast<size_t>(j + 4)] = a - b;
+            hFb = dOutBand;
+            fwht8(hFb);
         }
 
         constexpr float invSqrt8 = 0.35355339059327376220f; // 1 / sqrt(8)
@@ -1035,7 +1212,13 @@ private:
             // pushed). Short decays make most lines fall below the
             // threshold, which is the channel reduction for short decays.
             // The v1.3.1 fingerprint test bounds the audible difference.
-            const float fb = (g < 0.01f) ? 0.0f : g * (invSqrt8 * h[static_cast<size_t>(i)]);
+            // v1.5.0 Diffusion: the mixed feedback is blended with the
+            // line's own (band-weighted) output. At 100% this is the
+            // old term exactly; at 0% each line feeds back only itself.
+            float fbMix = invSqrt8 * hFb[static_cast<size_t>(i)];
+            if (safeDiffusion < 0.999f)
+                fbMix = safeDiffusion * fbMix + (1.0f - safeDiffusion) * dOutBand[static_cast<size_t>(i)];
+            const float fb = (g < 0.01f) ? 0.0f : g * fbMix;
             const float dIn = inj + fb;
             fdnDelays[static_cast<size_t>(i)].push(dIn);
         }
@@ -1417,7 +1600,7 @@ private:
     uint64_t metalFastPathSkips = 0;
     uint64_t springFastPathSkips = 0;
 
-    // FDN state & coefficient cache (shared by DENSE / PLATE / MOD / SHIMMER)
+    // FDN state & coefficient cache (shared by DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM)
     std::array<DelayLine, 8> fdnDelays;
     std::array<OnePoleLPF, 8> fdnDamp;
     float lastFdnSizeFactor = -1.0f;
@@ -1425,6 +1608,20 @@ private:
     const std::array<int, 8>* cachedFdnTable = nullptr;
     std::array<float, 8> cachedFdnLen {};
     std::array<float, 8> cachedFdnG {};
+
+    // v1.5.0 band Decay: per-line crossover filters (200 Hz LP / 2 kHz HP)
+    // and per-line per-band feedback-gain ratios to the nominal gain.
+    // bandActive is false at the defaults (all multipliers 1.0), so the
+    // split is skipped and the output is bit-identical to pre-v1.5.0.
+    std::array<BiquadFilter, 8> bandLp {};
+    std::array<BiquadFilter, 8> bandHp {};
+    std::array<float, 8> cachedBandSLow {};
+    std::array<float, 8> cachedBandSMid {};
+    std::array<float, 8> cachedBandSHigh {};
+    float lastBandLowMult = 1.0f;
+    float lastBandMidMult = 1.0f;
+    float lastBandHighMult = 1.0f;
+    bool bandActive = false;
 
     // MOD state: per-line LFO phase (golden-angle spread)
     std::array<float, 8> modPhase {};

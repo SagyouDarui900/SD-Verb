@@ -6,7 +6,10 @@ namespace
 {
 constexpr int kBaseWidth  = 720;
 constexpr int kBaseHeight = 560;
-constexpr int kVisHeight  = 172;
+// v1.5.0: visualizer 172 -> 152 px. The freed 20 px pay for the 4th
+// knob row in the columns (band Decay / Diffusion / Tail Mode) without
+// growing the 720x560 window.
+constexpr int kVisHeight  = 152;
 
 void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
 {
@@ -126,11 +129,11 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         applyTheme();
     };
 
-    // Column 1: SPACE CORE (7-mode selector)
+    // Column 1: SPACE CORE (9-mode selector)
     addAndMakeVisible(modeBox);
-    for (int i = 0; i < 7; ++i)
+    for (int i = 0; i < 9; ++i)
     {
-        static const char* kModeNames[7] = { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV" };
+        static const char* kModeNames[9] = { "DENSE", "METAL", "PLATE", "MOD", "SHIMMER", "SPRING", "CONV", "CHAMBER", "ROOM" };
         modeBox.addItem(kModeNames[i], i + 1);
     }
     modeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
@@ -170,6 +173,11 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     // Mode-specific row 3 (only one mode's controls are visible at a time)
     setupKnob(modDepthKnob, "mod_depth", "MOD",
               [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+    // v1.5.0 MOD Rate (MOD row 3, right cell): 0.05-10 Hz, 0.3 Hz is the
+    // fixed rate used before v1.5.0
+    setupKnob(modRateKnob, "mod_rate", "MOD RATE",
+              [](double v) { return juce::String(v, 2) + " Hz"; },
               parseStandardUnitValue);
     setupKnob(shimAmountKnob, "shim_amount", "SHIMMER",
               [](double v) { return juce::String(v, 1) + " %"; },
@@ -231,6 +239,12 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     irReverseAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         audioProcessor.getAPVTS(), "ir_reverse", irReverseButton);
 
+    // v1.5.0 Diffusion (column 1, row 4; FDN cores only): 0-100%,
+    // 100% is the full Hadamard mixing used before v1.5.0
+    setupKnob(diffusionKnob, "diffusion", "DIFFUSE",
+              [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+
     // Column 2: GATE & DUCKING
     addAndMakeVisible(gateActiveButton);
     gateActiveButton.setClickingTogglesState(true);
@@ -285,6 +299,15 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " ms"; },
               parseStandardUnitValue, 60);
 
+    // v1.5.0 Tail Mode (column 2, row 4, full-width combo). Reverse and
+    // Nonlin are wet-envelope shapes, not a lookahead: latency stays 0.
+    addAndMakeVisible(tailModeBox);
+    tailModeBox.addItem("TAIL: NORMAL", 1);
+    tailModeBox.addItem("TAIL: REVERSE", 2);
+    tailModeBox.addItem("TAIL: NONLIN", 3);
+    tailModeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "tail_mode", tailModeBox);
+
     // Column 3: TONE & MIX
     addAndMakeVisible(pdlySyncButton);
     pdlySyncButton.setClickingTogglesState(true);
@@ -321,6 +344,19 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     setupKnob(erBalanceKnob, "er_balance", "ER BAL",
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
+
+    // v1.5.0 Band Decay (column 3, row 4, three across; FDN cores only).
+    // Low doubles as the "low Decay multiplier" of item 2, so no
+    // duplicate parameter is created.
+    setupKnob(decayLowKnob, "decay_low", "D-LOW",
+              [](double v) { return juce::String(v, 2) + " x"; },
+              parseStandardUnitValue, 60);
+    setupKnob(decayMidKnob, "decay_mid", "D-MID",
+              [](double v) { return juce::String(v, 2) + " x"; },
+              parseStandardUnitValue, 60);
+    setupKnob(decayHighKnob, "decay_high", "D-HIGH",
+              [](double v) { return juce::String(v, 2) + " x"; },
+              parseStandardUnitValue, 60);
 
     // v1.3.0 bottom strip: WET & SYNC
     addAndMakeVisible(freezeButton);
@@ -399,11 +435,12 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     stopTimer();
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
-                      &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
+                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
                       &outGainKnob.slider, &erBalanceKnob.slider,
+                      &decayLowKnob.slider, &decayMidKnob.slider, &decayHighKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
                       &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
@@ -521,6 +558,8 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     const bool isConv = (algoIdx == 6);
     modDepthKnob.slider.setVisible(isMod);
     modDepthKnob.label.setVisible(isMod);
+    modRateKnob.slider.setVisible(isMod);
+    modRateKnob.label.setVisible(isMod);
     shimAmountKnob.slider.setVisible(isShimmer);
     shimAmountKnob.label.setVisible(isShimmer);
     shimIntervalKnob.slider.setVisible(isShimmer);
@@ -529,6 +568,20 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     irSelectBox.setVisible(isConv);
     irLoadButton.setVisible(isConv);
     irReverseButton.setVisible(isConv);
+
+    // v1.5.0: Diffusion and Band Decay only affect the FDN cores
+    // (DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM); METAL / SPRING
+    // / CONV hide them instead of showing a dead control
+    const bool isFdn = (algoIdx == 0 || algoIdx == 2 || algoIdx == 3 ||
+                        algoIdx == 4 || algoIdx == 7 || algoIdx == 8);
+    diffusionKnob.slider.setVisible(isFdn);
+    diffusionKnob.label.setVisible(isFdn);
+    decayLowKnob.slider.setVisible(isFdn);
+    decayLowKnob.label.setVisible(isFdn);
+    decayMidKnob.slider.setVisible(isFdn);
+    decayMidKnob.label.setVisible(isFdn);
+    decayHighKnob.slider.setVisible(isFdn);
+    decayHighKnob.label.setVisible(isFdn);
 
     const bool irReverseOn = apvts.getRawParameterValue("ir_reverse")->load() >= 0.5f;
     irReverseButton.setButtonText(irReverseOn ? "REVERSE: ON" : "REVERSE: OFF");
@@ -622,11 +675,12 @@ void SDVerbAudioProcessorEditor::applyTheme()
 
     const auto& pal = lookAndFeel.getCurrentPalette();
     for (auto* lbl : { &sizeKnob.label, &decayKnob.label, &predelayKnob.label, &predelayRateKnob.label, &dampingKnob.label,
-                       &modDepthKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &irSelectLabel,
+                       &modDepthKnob.label, &modRateKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &diffusionKnob.label, &irSelectLabel,
                        &gateThreshKnob.label, &gateHoldKnob.label, &gateRateKnob.label, &gateRelKnob.label, &duckingKnob.label,
                        &duckThreshKnob.label, &duckRatioKnob.label, &duckReleaseKnob.label,
                        &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label,
                        &outGainKnob.label, &erBalanceKnob.label,
+                       &decayLowKnob.label, &decayMidKnob.label, &decayHighKnob.label,
                        &bpmManualKnob.label, &wetHpfKnob.label, &wetLpfKnob.label, &wetMidKnob.label,
                        &erAmountKnob.label, &lrDelayKnob.label, &erSizeKnob.label })
     {
@@ -634,11 +688,12 @@ void SDVerbAudioProcessorEditor::applyTheme()
     }
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
-                      &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
+                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
                       &outGainKnob.slider, &erBalanceKnob.slider,
+                      &decayLowKnob.slider, &decayMidKnob.slider, &decayHighKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
                       &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
@@ -649,16 +704,20 @@ void SDVerbAudioProcessorEditor::applyTheme()
     sendLookAndFeelChange();
     presetBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     presetBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
-    presetBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    presetBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     modeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     modeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
-    modeBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    modeBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     irSelectBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     irSelectBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
-    irSelectBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    irSelectBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     duckModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     duckModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
-    duckModeBox.setColour(juce::ComboBox::outlineColourId, pal.mainAccent);
+    duckModeBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
+    // v1.5.0: Tail Mode combo, same colours as the other combos
+    tailModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    tailModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    tailModeBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     repaint();
 }
 
@@ -745,10 +804,14 @@ void SDVerbAudioProcessorEditor::rebuildSidebarDecorPath()
     const float sbW = static_cast<float>(getWidth()) * (164.0f / static_cast<float>(kBaseWidth));
 
     // --- 1. Upper-right accent honeycomb + 45-deg parallel lines (clear of SD-Verb text) ---
+    // v1.5.0: the cluster centre moved down/right (cy1 22 -> 30,
+    // cx1 sbW-14 -> sbW-12) and the 45-deg lines start lower (6 -> 14)
+    // and end higher (125 -> 118), so the decoration no longer crowds
+    // the SD-Verb logo text at the top of the sidebar.
     {
         const float rTop = 13.5f * scale;
-        const float cx1 = sbW - 14.0f * scaleX;
-        const float cy1 = 22.0f * scaleY;
+        const float cx1 = sbW - 12.0f * scaleX;
+        const float cy1 = 30.0f * scaleY;
         addHexagonToPath(sidebarDecorSubFillPath, cx1, cy1, rTop * 0.72f);
         addHexagonToPath(sidebarDecorStrokePath, cx1, cy1, rTop);
         addHexagonToPath(sidebarDecorStrokePath, cx1 - rTop * 1.55f, cy1 + rTop * 0.88f, rTop * 0.56f);
@@ -757,10 +820,10 @@ void SDVerbAudioProcessorEditor::rebuildSidebarDecorPath()
         for (int k = 0; k < 2; ++k)
         {
             const float off = static_cast<float>(k) * 4.0f * scale;
-            sidebarDecorStrokePath.startNewSubPath(cx1 - 36.0f * scaleX, 6.0f * scaleY + off);
-            sidebarDecorStrokePath.lineTo(sbW - 22.0f * scaleX - off, 6.0f * scaleY + off);
-            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 20.0f * scaleY + off * 1.6f);
-            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 125.0f * scaleY);
+            sidebarDecorStrokePath.startNewSubPath(cx1 - 36.0f * scaleX, 14.0f * scaleY + off);
+            sidebarDecorStrokePath.lineTo(sbW - 22.0f * scaleX - off, 14.0f * scaleY + off);
+            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 28.0f * scaleY + off * 1.6f);
+            sidebarDecorStrokePath.lineTo(sbW - 8.0f * scaleX - off, 118.0f * scaleY);
         }
     }
 
@@ -866,9 +929,10 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     }
 
     // Solid 2px pure-white (dark: #1E1F22) divider line inside right edge of sidebar + crisp outer edge
+    // v1.5.0: the outer edge is an auxiliary line (neutral grey)
     g.setColour(pal.baseBg);
     g.fillRect(sidebarW - 4.0f * scaleX, 0.0f, 2.0f, static_cast<float>(getHeight()));
-    g.setColour(pal.textMain);
+    g.setColour(pal.borderLine);
     g.fillRect(sidebarW - 1.5f, 0.0f, 1.5f, static_cast<float>(getHeight()));
 
     // Sidebar text: Title & Spec micro-label
@@ -888,7 +952,7 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     g.fillRect(12.0f * scaleX, 57.0f * scaleY, sidebarW - 26.0f * scaleX, 13.0f * scaleY);
     g.setColour(pal.textInverted);
     g.setFont(lookAndFeel.getNumericFontOptions(8.0f * scaleY));
-    g.drawFittedText("7 MODES // ZERO LATENCY // VST3",
+    g.drawFittedText("9 MODES // ZERO LATENCY // VST3",
                      juce::Rectangle<int>(juce::roundToInt(15.0f * scaleX), juce::roundToInt(57.0f * scaleY),
                                           juce::roundToInt(sidebarW - 32.0f * scaleX), juce::roundToInt(13.0f * scaleY)),
                      juce::Justification::centredLeft, 1, 0.80f);
@@ -972,24 +1036,36 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     g.drawFittedText(badgeText, badgeRect.reduced(5.0f * scaleX, 0.0f).toNearestInt(), juce::Justification::centred, 1);
 
     // 3. Area Divider Lines (solid opaque 1.5px)
-    g.setColour(pal.textMain);
+    // v1.5.0: auxiliary dividers use the neutral grey (borderLine).
+    // The column dividers stop at the bottom-strip divider instead of
+    // running through the strip and crossing the button row.
+    const float stripH = 100.0f * scaleY;
+    const float stripY = static_cast<float>(getHeight()) - stripH - 12.0f * scaleY;
+    g.setColour(pal.borderLine);
     g.fillRect(sidebarW, visH - 1.0f, static_cast<float>(getWidth()) - sidebarW, 1.5f);
 
     const float ctrlX = sidebarW;
     const float ctrlW = static_cast<float>(getWidth()) - sidebarW;
     const float colW  = ctrlW / 3.0f;
 
-    g.fillRect(ctrlX + colW - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
-    g.fillRect(ctrlX + colW * 2.0f - 0.75f, visH, 1.5f, static_cast<float>(getHeight()) - visH);
+    g.fillRect(ctrlX + colW - 0.75f, visH, 1.5f, stripY - 2.0f * scaleY - visH);
+    g.fillRect(ctrlX + colW * 2.0f - 0.75f, visH, 1.5f, stripY - 2.0f * scaleY - visH);
 
-    // v1.3.0 bottom strip: divider line + "4. WET & SYNC" section label
+    // v1.3.0 bottom strip: divider line + "4. WET & SYNC" section header
+    // band (same style as the column headers, aligned with the strip
+    // controls). The header makes the strip's function readable at a
+    // glance instead of 5 buttons + 7 knobs in one anonymous row.
     {
-        const float stripH = 112.0f * scaleY;
-        const float stripY = static_cast<float>(getHeight()) - stripH - 6.0f * scaleY;
-        g.setColour(pal.textMain);
         g.fillRect(sidebarW, stripY - 2.0f * scaleY, static_cast<float>(getWidth()) - sidebarW, 1.5f);
-        // (The strip controls are labelled individually; no section text
-        //  here, so it cannot overlap the bottom of column 1.)
+        const auto bandRect = juce::Rectangle<float>(sidebarW + 10.0f * scaleX, stripY,
+                                                     static_cast<float>(getWidth()) - sidebarW - 20.0f * scaleX,
+                                                     18.0f * scaleY);
+        g.setColour(pal.headerBandBg);
+        g.fillRect(bandRect);
+        g.setColour(pal.textInverted);
+        g.setFont(lookAndFeel.getHeavyFontOptions(10.2f * scaleY));
+        g.drawFittedText("4. WET & SYNC", bandRect.reduced(6.0f * scaleX, 0.0f).toNearestInt(),
+                         juce::Justification::centredLeft, 1, 0.80f);
     }
 
     // 4. Y2K Solid-band Section Headers (height 18px scaled + white heavy text)
@@ -1029,14 +1105,28 @@ void SDVerbAudioProcessorEditor::resized()
         const float visHf = static_cast<float>(visH);
         const float guideW = juce::jmin(visW * 0.30f, visHf * 0.92f);
         const int scopeRight = sidebarW + juce::roundToInt(visW - guideW - 2.0f) - 6;
-        const int scopeBadgeEnd = sidebarW + 6 + juce::roundToInt(juce::jmin(182.0f, visW - guideW - 14.0f));
+        // v1.5.0: the scope badge is 120 px (was 182 px) and shrinks
+        // proportionally below that at small widths, so the badge never
+        // collides with MIX LOCK / A / B / preset. The formula matches
+        // the badge width painted by VerbVisualizer::paintScope.
+        const float badgeWf = juce::jmin(120.0f, (visW - guideW - 14.0f) * 0.32f);
+        const int scopeBadgeEnd = sidebarW + 6 + juce::roundToInt(badgeWf);
         // v1.4.0: reserve room for MIX LOCK (72px) + A/B (26px each) +
-        // gaps to the left of the preset selector.
+        // gaps to the left of the preset selector. v1.5.0: 6 px gaps
+        // (was 4 px); at the minimum size the combo shrinks first and
+        // then the gaps shrink to 4 px, so every element keeps a gap.
         const int abW = juce::roundToInt(26.0f * scaleX);
         const int lockW = juce::roundToInt(72.0f * scaleX);
-        const int gap = juce::roundToInt(4.0f * scaleX);
-        const int reserveW = lockW + gap + abW + gap + abW + gap;
-        const int comboW = juce::jlimit(110, 194, scopeRight - scopeBadgeEnd - 6 - reserveW);
+        int gap = juce::roundToInt(6.0f * scaleX);
+        int reserveW = lockW + gap + abW + gap + abW + gap;
+        const int avail = scopeRight - scopeBadgeEnd - 7; // 7 px nominal gap (rounding slack -> >= 6 px)
+        int comboW = juce::jlimit(110, 194, avail - reserveW);
+        if (comboW + reserveW > avail)
+        {
+            gap = juce::roundToInt(4.0f * scaleX);
+            reserveW = lockW + gap + abW + gap + abW + gap;
+            comboW = juce::jmax(80, avail - reserveW);
+        }
         const int comboH = juce::roundToInt(18.0f * scaleY);
         const int comboY = juce::roundToInt(5.5f * scaleY);
         int bx = scopeRight - comboW - reserveW;
@@ -1055,31 +1145,32 @@ void SDVerbAudioProcessorEditor::resized()
     lightDarkButton.setBounds(juce::roundToInt(12.0f * scaleX), btnY, btnW, btnH);
     colorThemeButton.setBounds(sidebarW - btnW - juce::roundToInt(12.0f * scaleX), btnY, btnW, btnH);
 
-    // Bottom-right 3 Columns with generous bottom margin (12px scaled),
-    // shortened for the v1.3.0 bottom strip
-    const int stripH = juce::roundToInt(112.0f * scaleY);
+    // Bottom-right 3 Columns, 4 equal rows each (v1.5.0), shortened
+    // for the v1.3.0 bottom strip (100 px, 12 px bottom margin)
+    const int stripH = juce::roundToInt(100.0f * scaleY);
     const int ctrlX = sidebarW;
     const int ctrlY = visH + juce::roundToInt(25.0f * scaleY);
     const int ctrlW = getWidth() - sidebarW;
-    const int ctrlH = getHeight() - ctrlY - stripH - juce::roundToInt(18.0f * scaleY);
+    const int ctrlH = getHeight() - ctrlY - stripH - juce::roundToInt(24.0f * scaleY);
     const int colW  = ctrlW / 3;
 
     auto placeKnob = [this, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
-        const int lblH = juce::roundToInt(14.0f * scaleY);
+        const int lblH = juce::roundToInt(13.0f * scaleY);
         k.label.setFont(lookAndFeel.getNumericFontOptions(juce::jmax(10.0f, 11.5f * scaleY)));
         k.label.setBounds(cell.removeFromTop(lblH));
         k.slider.setBounds(cell.reduced(0, juce::roundToInt(1.0f * scaleY)));
     };
 
-    // Column 1: SPACE CORE (7-mode selector + 2x2 knobs + mode-specific row 3)
+    // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific
+    // row 3 + v1.5.0 Diffusion row 4). All rows share one height.
     {
-        auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
         modeBox.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 3;
+        const int rowH = col.getHeight() / 4;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(sizeKnob,         row1.removeFromLeft(halfW));
@@ -1091,15 +1182,16 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(dampingKnob,      row2);
 
         // Row 3: one mode's controls at a time (visibility in updateSidebarReadouts)
-        auto row3 = col;
+        auto row3 = col.removeFromTop(rowH);
         auto row3Left = row3.removeFromLeft(halfW);
         auto row3Right = row3;
         placeKnob(modDepthKnob,     row3Left);
+        placeKnob(modRateKnob,      row3Right);
         placeKnob(shimAmountKnob,   row3Left);
         placeKnob(shimIntervalKnob, row3Right);
         // CONV: IR selector (left cell) + LOAD / REVERSE buttons (right cell)
         {
-            const int lblH = juce::roundToInt(14.0f * scaleY);
+            const int lblH = juce::roundToInt(13.0f * scaleY);
             irSelectLabel.setFont(lookAndFeel.getNumericFontOptions(juce::jmax(10.0f, 11.5f * scaleY)));
             irSelectLabel.setBounds(row3Left.removeFromTop(lblH));
             irSelectBox.setBounds(row3Left.removeFromTop(juce::roundToInt(24.0f * scaleY)).reduced(2, 0));
@@ -1110,18 +1202,23 @@ void SDVerbAudioProcessorEditor::resized()
             auto btnBottom = row3Right.removeFromTop(juce::roundToInt(24.0f * scaleY));
             irReverseButton.setBounds(btnBottom.reduced(2, 0));
         }
+
+        // Row 4 (v1.5.0): Diffusion, FDN cores only (hidden otherwise)
+        auto row4 = col;
+        placeKnob(diffusionKnob, row4.removeFromLeft(halfW));
     }
 
-    // Column 2: GATE & DUCKING (2 toggle buttons + 3 rows of knobs)
+    // Column 2: GATE & DUCKING (2 toggle buttons + 4 rows of knobs).
+    // All rows share one height; v1.5.0 row 4 is the Tail Mode combo.
     {
-        auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
         gateActiveButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
         holdSyncButton.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 3;
+        const int rowH = col.getHeight() / 4;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(gateThreshKnob, row1.removeFromLeft(halfW));
@@ -1131,23 +1228,29 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(gateRelKnob,    row2.removeFromLeft(halfW));
         placeKnob(duckingKnob,    row2);
         // Row 3 (v1.4.0): ducking threshold / ratio / release, three across
-        auto row3 = col;
+        auto row3 = col.removeFromTop(rowH);
         const int thirdW = row3.getWidth() / 3;
         placeKnob(duckThreshKnob, row3.removeFromLeft(thirdW));
         placeKnob(duckRatioKnob,  row3.removeFromLeft(thirdW));
         placeKnob(duckReleaseKnob, row3);
+        // Row 4 (v1.5.0): Tail Mode, full-width combo, vertically centred
+        auto row4 = col;
+        const int comboH = juce::roundToInt(24.0f * scaleY);
+        row4.removeFromTop((row4.getHeight() - comboH) / 2);
+        tailModeBox.setBounds(row4.removeFromTop(comboH).reduced(2, 0));
     }
 
-    // Column 3: TONE & MIX (2 toggle buttons + 3 rows of knobs)
+    // Column 3: TONE & MIX (2 toggle buttons + 4 rows of knobs).
+    // All rows share one height; v1.5.0 row 4 is Band Decay, three across.
     {
-        auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
         pdlySyncButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
         lofiButton.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 3;
+        const int rowH = col.getHeight() / 4;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(lowCutKnob,  row1.removeFromLeft(halfW));
@@ -1156,16 +1259,26 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(widthKnob,   row2.removeFromLeft(halfW));
         placeKnob(mixKnob,     row2);
         // Row 3 (v1.4.0): output gain + ER balance
-        auto row3 = col;
+        auto row3 = col.removeFromTop(rowH);
         placeKnob(outGainKnob,   row3.removeFromLeft(halfW));
         placeKnob(erBalanceKnob, row3);
+        // Row 4 (v1.5.0): band Decay, three across, FDN cores only
+        auto row4 = col;
+        const int thirdW = row4.getWidth() / 3;
+        placeKnob(decayLowKnob,  row4.removeFromLeft(thirdW));
+        placeKnob(decayMidKnob,  row4.removeFromLeft(thirdW));
+        placeKnob(decayHighKnob, row4);
     }
 
-    // v1.3.0 bottom strip: buttons row + knobs (v1.4.0: 5 buttons, 7 knobs)
+    // v1.3.0 bottom strip: "4. WET & SYNC" section header (painted) +
+    // buttons row + knobs. v1.5.0: 100 px high, 12 px bottom margin,
+    // 10 px right margin (was 112 px / 6 px / 4 px: the LIMIT button
+    // touched the frame and the knob values sat on the bottom edge).
     {
-        const int stripY = getHeight() - stripH - juce::roundToInt(6.0f * scaleY);
+        const int stripY = getHeight() - stripH - juce::roundToInt(12.0f * scaleY);
         auto strip = juce::Rectangle<int>(sidebarW, stripY, getWidth() - sidebarW, stripH)
-                         .reduced(juce::roundToInt(4.0f * scaleX), 0);
+                         .reduced(juce::roundToInt(10.0f * scaleX), 0);
+        strip.removeFromTop(juce::roundToInt(18.0f * scaleY)); // header band (painted in paint())
         auto btnRow = strip.removeFromTop(juce::roundToInt(24.0f * scaleY));
         const int fifthW = btnRow.getWidth() / 5;
         freezeButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));

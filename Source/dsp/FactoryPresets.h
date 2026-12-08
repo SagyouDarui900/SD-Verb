@@ -6,9 +6,9 @@ namespace sdverb
 struct FactoryPreset
 {
     const char* name;
-    int algo;           // 0 = DENSE, 1 = METAL, 2 = PLATE, 3 = MOD, 4 = SHIMMER, 5 = SPRING, 6 = CONV
+    int algo;           // 0 = DENSE, 1 = METAL, 2 = PLATE, 3 = MOD, 4 = SHIMMER, 5 = SPRING, 6 = CONV, 7 = CHAMBER, 8 = ROOM
     float size;         // 10..100 %
-    float decay;        // 0.05..5.0 s
+    float decay;        // 0.05..10.0 s
     bool pdlySync;
     float predelay;     // 0..100 ms
     int pdlyRate;       // 0..9 (1/64, 1/32, 1/16T, 1/16, 1/8T, 1/8, 1/4, 1/2, 1/8D, 1/4D)
@@ -33,7 +33,7 @@ struct FactoryPreset
     // v1.3.0 (appended; existing field order is unchanged)
     float bpmManual;    // 20..300 BPM (manual BPM when Use Host BPM is off)
     bool bpmHost;       // use the DAW playhead BPM when available
-    bool decaySync;     // Decay follows 60 / BPM * 10 s (capped at 5.0 s)
+    bool decaySync;     // Decay follows 60 / BPM * 10 s (capped at 10.0 s)
     float wetHpf;       // 20..1000 Hz (wet-only low cut)
     float wetLpf;       // 1000..20000 Hz (wet-only high cut)
     float wetMid;       // -24..+6 dB at 500 Hz (wet-only mid cut/boost)
@@ -50,6 +50,18 @@ struct FactoryPreset
     bool outLimit = true;       // output limiter on/off (ceiling -0.2 dBFS)
     float erBalance = 50.0f;    // 0..100 % ER/Late balance
     float erSize = 1.0f;        // 0.5..2.0x ER tap-delay scale
+    // v1.5.0 (appended with defaults; the 17 initializers below omit
+    // them, so every existing preset keeps the old behaviour)
+    // Band Decay is one control set: decayLow is the low band of it
+    // (<= 200 Hz), not a separate "low decay" feature. Diffusion and
+    // band Decay only affect the FDN cores (DENSE / PLATE / MOD /
+    // SHIMMER / CHAMBER / ROOM); METAL / SPRING / CONV ignore them.
+    float decayLow = 1.0f;      // 0.25..4.0x low-band (<= 200 Hz) Decay multiplier
+    float decayMid = 1.0f;      // 0.25..4.0x mid-band Decay multiplier
+    float decayHigh = 1.0f;     // 0.25..4.0x high-band (>= 2 kHz) Decay multiplier
+    float modRate = 0.3f;       // 0.05..10 Hz MOD LFO rate (0.3 = the old fixed rate)
+    float diffusion = 100.0f;   // 0..100 % FDN mixing (100% = the old full Hadamard mixing)
+    int tailMode = 0;           // 0 = Normal, 1 = Reverse, 2 = Nonlin
 };
 
 inline constexpr FactoryPreset kFactoryPresets[] = {

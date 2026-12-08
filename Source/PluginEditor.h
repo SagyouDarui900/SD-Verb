@@ -106,12 +106,15 @@ private:
     bool isDarkTheme = false;
     bool isCyanTheme = false;
 
-    // Column 1: SPACE CORE (7-mode selector + 2x2 knobs + mode-specific row)
+    // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific row + diffusion row)
     juce::ComboBox modeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
     LabeledKnob sizeKnob, decayKnob, predelayKnob, predelayRateKnob, dampingKnob;
     // Mode-specific row 3 (shown only in their mode)
-    LabeledKnob modDepthKnob, shimAmountKnob, shimIntervalKnob;
+    LabeledKnob modDepthKnob, modRateKnob, shimAmountKnob, shimIntervalKnob;
+    // v1.5.0 Diffusion (row 4, FDN cores only: DENSE / PLATE / MOD /
+    // SHIMMER / CHAMBER / ROOM)
+    LabeledKnob diffusionKnob;
     juce::Label irSelectLabel;
     juce::ComboBox irSelectBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> irSelectAttachment;
@@ -126,6 +129,9 @@ private:
     LabeledKnob gateThreshKnob, gateHoldKnob, gateRateKnob, gateRelKnob, duckingKnob;
     // v1.4.0 ducking parameters (row 3, three across)
     LabeledKnob duckThreshKnob, duckRatioKnob, duckReleaseKnob;
+    // v1.5.0 Tail Mode (row 4, full-width combo: NORMAL / REVERSE / NONLIN)
+    juce::ComboBox tailModeBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> tailModeAttachment;
 
     // Column 3: TONE & MIX
     juce::TextButton pdlySyncButton   { "PDLY: OFF" };
@@ -133,6 +139,8 @@ private:
     LabeledKnob lowCutKnob, highCutKnob, widthKnob, mixKnob;
     // v1.4.0 output / ER parameters (row 3)
     LabeledKnob outGainKnob, erBalanceKnob;
+    // v1.5.0 Band Decay (row 4, three across; FDN cores only)
+    LabeledKnob decayLowKnob, decayMidKnob, decayHighKnob;
 
     // v1.3.0 bottom strip: WET & SYNC
     juce::TextButton freezeButton    { "FREEZE: OFF" };

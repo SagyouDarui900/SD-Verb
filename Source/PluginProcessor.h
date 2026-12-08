@@ -216,6 +216,14 @@ private:
     std::atomic<float>* outLimitParam    = nullptr;
     std::atomic<float>* erBalanceParam   = nullptr;
     std::atomic<float>* erSizeParam      = nullptr;
+    // v1.5.0 parameters (appended; existing parameter order is unchanged).
+    // decayLow is the low band of the band-Decay set (see FactoryPresets).
+    std::atomic<float>* decayLowParam    = nullptr;
+    std::atomic<float>* decayMidParam    = nullptr;
+    std::atomic<float>* decayHighParam   = nullptr;
+    std::atomic<float>* modRateParam     = nullptr;
+    std::atomic<float>* diffusionParam   = nullptr;
+    std::atomic<float>* tailModeParam    = nullptr;
     std::atomic<float>* lofiEnabledParam = nullptr;
     std::atomic<float>* widthParam       = nullptr;
     std::atomic<float>* mixParam         = nullptr;
@@ -345,6 +353,30 @@ private:
     juce::ValueTree abSlotB;
     int abActiveSlot = 0;
     std::atomic<bool> mixLockAtomic { false };
+
+    // v1.5.0 Tail modes (Reverse / Nonlin): zero-latency wet-envelope
+    // shaping, applied to the Wet signal after the core (ER / WetEq)
+    // and before the gate / width / mix post-core. Normal mode is a
+    // straight pass-through (gain 1.0, no per-sample work). Reverse
+    // suppresses the wet while dry input is active and swells it up
+    // (~150 ms) after the dry stops, using the tail already in the
+    // core — no lookahead buffer, so latency stays 0. Nonlin holds the
+    // wet at full level for 40% of the Decay time after the dry stops,
+    // then cuts it fast (~40 ms); it is triggered by dry activity
+    // ending, not by a level threshold, so it differs from the Gate
+    // (user threshold / hold / release on the wet) and works with the
+    // Gate off. All gains slew with one-pole smoothing to avoid clicks.
+    float tailDryEnv = 0.0f;
+    float tailDryEnvReleaseAlpha = 0.999f; // dry envelope, 50 ms release
+    float tailGain = 1.0f;
+    float tailGainFastAlpha = 0.999f;      // 5 ms (open / close fast)
+    float tailGainSwellAlpha = 0.999f;     // 150 ms (Reverse swell up)
+    float tailGainCutAlpha = 0.999f;       // 40 ms (Nonlin cut)
+    int tailSamplesSinceDryEnd = 1 << 24;
+
+    // Returns the Tail-mode wet gain for this sample (1.0 in Normal
+    // mode). Must be called once per sample, in order, for both paths.
+    float updateTailModeGain(float dryL, float dryR, float decaySec, int tailMode, double sampleRate);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SDVerbAudioProcessor)
 };
