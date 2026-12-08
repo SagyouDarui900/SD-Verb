@@ -33,6 +33,13 @@ SDVerbAudioProcessor::SDVerbAudioProcessor()
     gateRateParam    = apvts.getRawParameterValue("gate_rate");
     gateRelParam     = apvts.getRawParameterValue("gate_rel");
     duckAmountParam  = apvts.getRawParameterValue("duck_amount");
+    duckThreshParam  = apvts.getRawParameterValue("duck_thresh");
+    duckRatioParam   = apvts.getRawParameterValue("duck_ratio");
+    duckReleaseParam = apvts.getRawParameterValue("duck_release");
+    outGainParam     = apvts.getRawParameterValue("out_gain");
+    outLimitParam    = apvts.getRawParameterValue("out_limit");
+    erBalanceParam   = apvts.getRawParameterValue("er_balance");
+    erSizeParam      = apvts.getRawParameterValue("er_size");
     lofiEnabledParam = apvts.getRawParameterValue("lofi_enabled");
     widthParam       = apvts.getRawParameterValue("width");
     mixParam         = apvts.getRawParameterValue("mix");
@@ -211,6 +218,40 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
         juce::NormalisableRange<float>(0.0f, 40.0f, 0.1f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel("ms")));
 
+    // --- v1.4.0 parameters (appended at the end; existing order is unchanged) ---
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("duck_thresh", 1), "Duck Thresh",
+        juce::NormalisableRange<float>(-60.0f, 0.0f, 0.1f), -36.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("duck_ratio", 1), "Duck Ratio",
+        juce::NormalisableRange<float>(1.0f, 10.0f, 0.1f), 1.0f,
+        juce::AudioParameterFloatAttributes().withLabel(":1")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("duck_release", 1), "Duck Release",
+        juce::NormalisableRange<float>(10.0f, 500.0f, 1.0f, 0.5f), 80.0f,
+        juce::AudioParameterFloatAttributes().withLabel("ms")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("out_gain", 1), "Output Gain",
+        juce::NormalisableRange<float>(-24.0f, 12.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("out_limit", 1), "Output Limiter", true));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("er_balance", 1), "ER Balance",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 50.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("er_size", 1), "ER Size",
+        juce::NormalisableRange<float>(0.5f, 2.0f, 0.01f), 1.0f,
+        juce::AudioParameterFloatAttributes().withLabel("x")));
+
     return { params.begin(), params.end() };
 }
 
@@ -259,6 +300,14 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     wetMidSmooth.reset(safeSr, smoothTimeSec);
     erAmountSmooth.reset(safeSr, smoothTimeSec);
     lrDelaySmooth.reset(safeSr, smoothTimeSec);
+    outGainSmooth.reset(safeSr, smoothTimeSec);
+
+    // v1.4.0 output limiter: 1 ms attack / 100 ms release on the
+    // stereo-linked gain reduction
+    outLimAttackAlpha  = std::exp(-1.0f / (0.001f * static_cast<float>(safeSr)));
+    outLimReleaseAlpha = std::exp(-1.0f / (0.100f * static_cast<float>(safeSr)));
+    outLimGain = 1.0f;
+    outLimCeilingLin = std::pow(10.0f, kOutCeilingDb / 20.0f);
 
     sizeSmooth.setCurrentAndTargetValue(sizeParam->load());
     decaySmooth.setCurrentAndTargetValue(decayParam->load());
@@ -279,6 +328,9 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     wetMidSmooth.setCurrentAndTargetValue(wetMidParam->load());
     erAmountSmooth.setCurrentAndTargetValue(erAmountParam->load());
     lrDelaySmooth.setCurrentAndTargetValue(lrDelayParam->load());
+    // v1.4.0: the output-gain smoother tracks the linear gain, not dB,
+    // so the per-sample path never calls std::pow (see outLimCeilingLin)
+    outGainSmooth.setCurrentAndTargetValue(std::pow(10.0f, outGainParam->load() / 20.0f));
 
     // 8 ms downsampling window for 160-point visualizer
     scopeSamplesPerPoint = std::max(1, static_cast<int>(std::round(0.008 * safeSr)));
@@ -345,10 +397,12 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     float dryL, float dryR, float wetL, float wetR,
     bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
     float width, float mix, bool isPlaying, float& outL, float& outR,
-    int duckMode, float lrDelayMs)
+    int duckMode, float lrDelayMs,
+    float duckThreshDb, float duckRatio, float duckReleaseMs)
 {
     // 2. Envelope Follower + Gate & Hold + Ducking
-    auto gdResult = gateDucker.processSample(dryL, dryR, gateEnabled, gateThresh, holdSamples, gateRelMs, duckAmt);
+    auto gdResult = gateDucker.processSample(dryL, dryR, gateEnabled, gateThresh, holdSamples, gateRelMs, duckAmt,
+                                             duckThreshDb, duckRatio, duckReleaseMs);
 
     const float vcaGain = gdResult.gateGain * gdResult.duckGain;
     wetL *= vcaGain;
@@ -398,7 +452,8 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
         widR = dR;
     }
 
-    // 4. Dry / Wet Mix
+    // 4. Dry / Wet Mix (output gain / limiter run afterwards in
+    // applyOutputStage, as a separate pass over the finished block)
     const float m = mix * 0.01f;
     outL = (1.0f - m) * dryL + m * widL;
     outR = (1.0f - m) * dryR + m * widR;
@@ -431,6 +486,68 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     }
 
     return gdResult;
+}
+
+// v1.4.0 output stage: output gain + soft limiter (ceiling -0.2 dBFS).
+// Stereo-linked: one gain for both channels, so the stereo image never
+// shifts. At 0 dB gain and below the ceiling the limiter gain stays at
+// 1.0 and the hard clamp is a no-op, so existing presets sound exactly
+// as before. With the limiter off, only the gain applies and the output
+// is unclamped (pre-v1.4.0 behaviour). The gain smoother tracks linear
+// gain (converted from dB once per block), so this loop contains no
+// std::pow calls. This runs as a separate pass over the finished block
+// instead of inside processPostCore, so the FDN loop keeps its v1.3.2
+// shape and speed; the limiter gain is only updated when a sample
+// exceeds the ceiling or is still recovering, and the limiter state is
+// hoisted into locals for the pass.
+void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSamples, bool outLimitOn)
+{
+    const float ceilingLin = outLimCeilingLin;
+    // The limiter gain is only touched when a sample actually exceeds
+    // the ceiling or the gain is still recovering; below the ceiling
+    // with the gain at 1.0 the output is untouched. The limiter state
+    // is hoisted into locals for the duration of the pass (the loop
+    // writes through the output pointers, so member loads in the loop
+    // cannot be hoisted by the compiler); the audio thread owns this
+    // state, so writing it back at the end is exact.
+    float limGain = outLimGain;
+    const float atkAlpha = outLimAttackAlpha;
+    const float relAlpha = outLimReleaseAlpha;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float og = outGainSmooth.getNextValue();
+        float l = outL[i] * og;
+        float r = outR[i] * og;
+        if (outLimitOn)
+        {
+            const float det = std::max(std::abs(l), std::abs(r));
+            if (det > ceilingLin)
+            {
+                const float target = ceilingLin / det;
+                if (target < limGain)
+                    limGain = atkAlpha * limGain + (1.0f - atkAlpha) * target;
+                else
+                    limGain = relAlpha * limGain + (1.0f - relAlpha) * target;
+                l = std::clamp(l * limGain, -ceilingLin, ceilingLin);
+                r = std::clamp(r * limGain, -ceilingLin, ceilingLin);
+            }
+            else if (limGain < 1.0f)
+            {
+                limGain = relAlpha * limGain + (1.0f - relAlpha) * 1.0f;
+                l *= limGain;
+                r *= limGain;
+            }
+        }
+        else if (limGain < 1.0f)
+        {
+            limGain = relAlpha * limGain + (1.0f - relAlpha) * 1.0f;
+            l *= limGain;
+            r *= limGain;
+        }
+        outL[i] = l;
+        outR[i] = r;
+    }
+    outLimGain = limGain;
 }
 
 void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -473,6 +590,17 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     wetMidSmooth.setTargetValue(wetMidParam->load());
     erAmountSmooth.setTargetValue(erAmountParam->load());
     lrDelaySmooth.setTargetValue(lrDelayParam->load());
+    outGainSmooth.setTargetValue(std::pow(10.0f, outGainParam->load() / 20.0f));
+
+    // v1.4.0 block-constant duck / ER parameters (no per-sample
+    // smoothing needed: duck gains are smoothed by their own attack /
+    // release alphas, ER balance/size only move tap reads and gains)
+    const float duckThreshDb  = duckThreshParam->load();
+    const float duckRatio     = duckRatioParam->load();
+    const float duckReleaseMs = duckReleaseParam->load();
+    const bool  outLimitOn    = outLimitParam->load() >= 0.5f;
+    const float erBalancePct  = erBalanceParam->load();
+    const float erSizeFactor  = erSizeParam->load();
 
     const bool pdlySync    = pdlySyncParam->load() >= 0.5f;
     const int  pdlyRateIdx = static_cast<int>(pdlyRateParam->load());
@@ -610,7 +738,7 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 if (curErAmount > 0.0f)
                 {
                     float erL = 0.0f, erR = 0.0f;
-                    earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+                    earlyRefl.process(dryL, dryR, curErAmount, erBalancePct, erSizeFactor, erL, erR);
                     wetL += erL;
                     wetR += erR;
                 }
@@ -626,8 +754,12 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                                                gateEnabled, curGateThresh, holdSamples,
                                                curGateRelMs, curDuckAmt, curWidth, curMix,
                                                isPlaying, outL[idx], outR[idx],
-                                               duckMode, curLrDelay);
+                                               duckMode, curLrDelay,
+                                               duckThreshDb, duckRatio, duckReleaseMs);
             }
+
+            // v1.4.0 output stage for this chunk
+            applyOutputStage(outL + chunkStart, outR + chunkStart, chunkSamples, outLimitOn);
         }
 
         gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
@@ -723,7 +855,7 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         if (curErAmount > 0.0f)
         {
             float erL = 0.0f, erR = 0.0f;
-            earlyRefl.process(dryL, dryR, curErAmount, erL, erR);
+            earlyRefl.process(dryL, dryR, curErAmount, erBalancePct, erSizeFactor, erL, erR);
             wetL += erL;
             wetR += erR;
         }
@@ -736,8 +868,12 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                                        gateEnabled, curGateThresh, holdSamples,
                                        curGateRelMs, curDuckAmt, curWidth, curMix,
                                        isPlaying, outL[i], outR[i],
-                                       duckMode, curLrDelay);
+                                       duckMode, curLrDelay,
+                                       duckThreshDb, duckRatio, duckReleaseMs);
     }
+
+    // v1.4.0 output stage for the finished block
+    applyOutputStage(outL, outR, numSamples, outLimitOn);
 
     gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
     duckGainAtomic.store(lastGdResult.duckGain, std::memory_order_relaxed);
@@ -836,6 +972,58 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("freeze",       p.freeze ? 1.0f : 0.0f);
     setParamValue("duck_mode",    static_cast<float>(p.duckMode));
     setParamValue("lr_delay",     p.lrDelay);
+    setParamValue("duck_thresh",  p.duckThresh);
+    setParamValue("duck_ratio",   p.duckRatio);
+    setParamValue("duck_release", p.duckRelease);
+    setParamValue("out_gain",     p.outGain);
+    setParamValue("out_limit",    p.outLimit ? 1.0f : 0.0f);
+    setParamValue("er_balance",   p.erBalance);
+    setParamValue("er_size",      p.erSize);
+}
+
+// --- v1.4.0: A/B slots and Mix lock ---
+void SDVerbAudioProcessor::storeAbSlot(int slot)
+{
+    auto state = apvts.copyState();
+    if (slot == 0)
+        abSlotA = state;
+    else
+        abSlotB = state;
+    abActiveSlot = juce::jlimit(0, 1, slot);
+}
+
+bool SDVerbAudioProcessor::hasAbSlot(int slot) const noexcept
+{
+    const auto& tree = (slot == 0) ? abSlotA : abSlotB;
+    return tree.isValid() && tree.hasType(apvts.state.getType());
+}
+
+void SDVerbAudioProcessor::recallAbSlot(int slot)
+{
+    const int s = juce::jlimit(0, 1, slot);
+    if (!hasAbSlot(s))
+        return;
+    const float lockedMix = getMixLock() ? mixParam->load() : 0.0f;
+    apvts.replaceState((s == 0) ? abSlotA : abSlotB);
+    if (getMixLock())
+    {
+        if (auto* param = apvts.getParameter("mix"))
+            param->setValueNotifyingHost(param->convertTo0to1(lockedMix));
+    }
+    abActiveSlot = s;
+}
+
+void SDVerbAudioProcessor::applyProgramWithMixLock(int index)
+{
+    if (!getMixLock())
+    {
+        setCurrentProgram(index);
+        return;
+    }
+    const float lockedMix = mixParam->load();
+    setCurrentProgram(index);
+    if (auto* param = apvts.getParameter("mix"))
+        param->setValueNotifyingHost(param->convertTo0to1(lockedMix));
 }
 
 const juce::String SDVerbAudioProcessor::getProgramName(int index)
@@ -875,6 +1063,22 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 
         apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+
+        // v1.4.0: states saved before the new parameters existed have
+        // no entry for them. Reset those to their defaults (setValue,
+        // no host notification — same silent-restore rule as L4) so an
+        // old project never loads with a stale or arbitrary value.
+        static const char* kV140ParamIds[] = {
+            "duck_thresh", "duck_ratio", "duck_release",
+            "out_gain", "out_limit", "er_balance", "er_size"
+        };
+        for (const char* id : kV140ParamIds)
+        {
+            if (xmlState->getChildByAttribute("id", juce::String(id)) != nullptr)
+                continue;
+            if (auto* param = apvts.getParameter(id))
+                param->setValue(param->getDefaultValue());
+        }
 
         // Restore the user IR file path (stored outside the APVTS). If the
         // file still exists it is reloaded; otherwise fall back to the

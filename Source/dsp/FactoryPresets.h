@@ -41,6 +41,15 @@ struct FactoryPreset
     bool freeze;        // hold the tail (FDN / Schroeder cores; CONV ignores it)
     int duckMode;       // 0 = Single, 1 = 2-Stage
     float lrDelay;      // 0..40 ms right-channel wet delay offset
+    // v1.4.0 (appended with defaults; the 17 initializers below omit
+    // them, so every existing preset keeps the old behaviour)
+    float duckThresh = -36.0f;  // -60..0 dB ducking threshold
+    float duckRatio = 1.0f;     // 1..10 ducking ratio
+    float duckRelease = 80.0f;  // 10..500 ms ducking release
+    float outGain = 0.0f;       // -24..+12 dB output gain
+    bool outLimit = true;       // output limiter on/off (ceiling -0.2 dBFS)
+    float erBalance = 50.0f;    // 0..100 % ER/Late balance
+    float erSize = 1.0f;        // 0.5..2.0x ER tap-delay scale
 };
 
 inline constexpr FactoryPreset kFactoryPresets[] = {

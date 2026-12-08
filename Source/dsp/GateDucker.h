@@ -41,9 +41,12 @@ public:
         envAttackAlpha  = std::exp(-1.0f / (0.001f * static_cast<float>(sampleRate)));
         envReleaseAlpha = std::exp(-1.0f / (0.050f * static_cast<float>(sampleRate)));
 
-        // Ducking Smoother: Attack 2.0 ms, Release 80.0 ms
+        // Ducking Smoother: Attack 2.0 ms (fixed), Release 80.0 ms
+        // (v1.4.0 default; processSample() recomputes the release alpha
+        // when the duck_release parameter changes)
         duckAttackAlpha  = std::exp(-1.0f / (0.002f * static_cast<float>(sampleRate)));
         duckReleaseAlpha = std::exp(-1.0f / (0.080f * static_cast<float>(sampleRate)));
+        lastDuckReleaseMs = 80.0f;
 
         // Gate open smoothing (1.5 ms) to avoid click on re-open
         gateOpenAlpha = std::exp(-1.0f / (0.0015f * static_cast<float>(sampleRate)));
@@ -77,8 +80,20 @@ public:
     SDVERB_FORCE_INLINE ProcessResult processSample(float dryL, float dryR,
                                        bool gateEnabled, float gateThreshDb,
                                        int holdSamples, float gateReleaseMs,
-                                       float duckAmountPercent) noexcept
+                                       float duckAmountPercent,
+                                       float duckThreshDb = -36.0f,
+                                       float duckRatio = 1.0f,
+                                       float duckReleaseMs = 80.0f) noexcept
     {
+        // v1.4.0: ducking release is a parameter now (attack stays fixed
+        // at 2 ms). Recompute the release alpha only when it changes
+        // (same caching pattern as the gate release alpha below).
+        if (std::abs(duckReleaseMs - lastDuckReleaseMs) > 1.0e-4f)
+        {
+            lastDuckReleaseMs = duckReleaseMs;
+            const float relSec = std::max(0.001f, duckReleaseMs * 0.001f);
+            duckReleaseAlpha = std::exp(-1.0f / (relSec * static_cast<float>(sampleRate)));
+        }
         // 1. Shared Peak Envelope Follower
         const float xPeak = std::max(std::abs(dryL), std::abs(dryR));
         if (xPeak > envIn)
@@ -155,16 +170,25 @@ public:
             }
         }
 
-        // 3. Built-in Reverb Ducking (Fixed threshold -36.0 dB)
-        // v1.3.1: the log10 is only needed while ducking is active. At
-        // Ducking 0% the target is always 1.0, so the gain just releases
-        // toward 1.0 with the same time constant as before.
+        // 3. Built-in Reverb Ducking (v1.4.0: threshold / ratio /
+        // release are parameters; attack stays fixed at 2 ms. The
+        // defaults -36 dB, ratio 1.0, 80 ms reproduce the old fixed
+        // behaviour exactly:
+        // over = (envDb - thresh) / (-thresh) and ratio 1 keeps
+        // gTarget = 1 - amount * over. Ratio > 1 raises over to the
+        // power 1/ratio, so the same envelope ducks harder.
         const float duckAmount = duckAmountEarly;
         if (duckAmount > 0.0f)
         {
             const float envDb = 20.0f * std::log10(std::max(envIn, 1.0e-5f));
-            const float over = std::clamp((envDb - (-36.0f)) / 36.0f, 0.0f, 1.0f);
-            const float gTarget = 1.0f - duckAmount * over;
+            const float thresh = std::clamp(duckThreshDb, -60.0f, -0.1f);
+            const float over = std::clamp((envDb - thresh) / (-thresh), 0.0f, 1.0f);
+            const float ratio = std::clamp(duckRatio, 1.0f, 10.0f);
+            // Ratio 1.0 is the default (and the old fixed behaviour):
+            // skip the std::pow call, it costs a per-sample powf while
+            // ducking is active.
+            const float shaped = (ratio <= 1.0f) ? over : std::pow(over, 1.0f / ratio);
+            const float gTarget = 1.0f - duckAmount * shaped;
 
             if (gTarget < duckGain)
                 duckGain = duckAttackAlpha * duckGain + (1.0f - duckAttackAlpha) * gTarget;
@@ -199,6 +223,7 @@ private:
     float cachedCloseThreshLin = 0.0446684f;
     float lastGateReleaseMs = -1.0f;
     float cachedRelAlpha = 0.999f;
+    float lastDuckReleaseMs = 80.0f;
 };
 
 } // namespace sdverb

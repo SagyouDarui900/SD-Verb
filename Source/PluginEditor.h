@@ -78,7 +78,8 @@ private:
 
     void setupKnob(LabeledKnob& knob, const juce::String& paramId, const juce::String& name,
                    std::function<juce::String(double)> textFormatter = nullptr,
-                   std::function<double(const juce::String&)> textParser = nullptr);
+                   std::function<double(const juce::String&)> textParser = nullptr,
+                   int textBoxWidth = 78);
     void updateSidebarReadouts();
     void updateVisualizerShape();
     void applyTheme();
@@ -89,6 +90,15 @@ private:
     sdverb::VerbVisualizer visualizer;
     juce::ComboBox presetBox;
     int lastPresetIdx = -1;
+
+    // v1.4.0: A/B slots and Mix lock (in the visualizer header, left of
+    // the preset selector). The slots live in the processor; the buttons
+    // only call store/recall, mirroring SD-Blast.
+    juce::TextButton abAButton { "A" };
+    juce::TextButton abBButton { "B" };
+    juce::TextButton mixLockButton { "MIX LOCK" };
+    int lastAbSlot = 0;
+    bool lastMixLock = false;
 
     // Theme controls (in Left Sidebar)
     juce::TextButton lightDarkButton { "LIGHT" };
@@ -114,11 +124,15 @@ private:
     juce::TextButton gateActiveButton { "GATE OFF" };
     juce::TextButton holdSyncButton   { "SYNC: OFF" };
     LabeledKnob gateThreshKnob, gateHoldKnob, gateRateKnob, gateRelKnob, duckingKnob;
+    // v1.4.0 ducking parameters (row 3, three across)
+    LabeledKnob duckThreshKnob, duckRatioKnob, duckReleaseKnob;
 
     // Column 3: TONE & MIX
     juce::TextButton pdlySyncButton   { "PDLY: OFF" };
     juce::TextButton lofiButton       { "LO-FI: OFF" };
     LabeledKnob lowCutKnob, highCutKnob, widthKnob, mixKnob;
+    // v1.4.0 output / ER parameters (row 3)
+    LabeledKnob outGainKnob, erBalanceKnob;
 
     // v1.3.0 bottom strip: WET & SYNC
     juce::TextButton freezeButton    { "FREEZE: OFF" };
@@ -127,6 +141,10 @@ private:
     juce::ComboBox duckModeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> duckModeAttachment;
     LabeledKnob bpmManualKnob, wetHpfKnob, wetLpfKnob, wetMidKnob, erAmountKnob, lrDelayKnob;
+    // v1.4.0: ER size (bottom strip) and output limiter toggle (button row)
+    LabeledKnob erSizeKnob;
+    juce::TextButton outLimitButton { "LIMIT: ON" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> outLimitAttachment;
 
     // Button attachments
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> gateActiveAttachment;

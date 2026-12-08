@@ -50,13 +50,22 @@ Found by a REAPER compatibility check (pluginval all-pass, VST3 validation clean
 - **L4 — State restore no longer notifies the host**: loading a user IR during `setStateInformation` (and the missing-file fallback to Hall) used `setValueNotifyingHost` on `ir_select`, which could record an unintended automation point in REAPER when a project is opened with automation write enabled. Restore now uses plain `setValue`; loading an IR from the editor still notifies the host.
 - **L5 — Knob label fixed**: the Pre-Delay Rate knob was labelled `PRE-DLY`, the same as the Pre-Delay (ms) knob. It is now `PD-RATE`. The parameter names were already distinct, so REAPER's parameter list was unaffected.
 
-Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo output is required by design), **L3** (CONV IR rebuilds are timer-driven, so offline bounces faster than real time can lag IR changes — a consequence of building IRs off the audio thread), **L6** (preset changes notify the host for all 34 parameters — standard JUCE behaviour).
+Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo output is required by design), **L3** (CONV IR rebuilds are timer-driven, so offline bounces faster than real time can lag IR changes — a consequence of building IRs off the audio thread), **L6** (preset changes notify the host for all 41 parameters — standard JUCE behaviour).
+
+## v1.4.0: Light Feature Additions
+
+41 parameters (was 34). The 7 new parameters are appended after the existing 34, so the order and IDs of the existing parameters are unchanged and old saved states load with the new parameters at their defaults. Zero latency is unchanged. No DSP change at the new defaults: existing presets sound identical.
+
+- **Ducking Threshold / Ratio / Release**: the ducker threshold (`-60 - 0 dB`, default `-36 dB`), ratio (`1 - 10`, default `1`), and release (`10 - 500 ms`, default `80 ms`) are now adjustable; attack stays fixed at `2.0 ms`. Ratio `1` reproduces the old behaviour exactly. The existing envelope follower is reused; no new DSP stage is added.
+- **Output Limiter + Output Gain**: a soft limiter with a `-0.2 dBFS` ceiling (default `ON`) and output gain (`-24 - +12 dB`, default `0 dB`) are added at the output stage. With the limiter on, the `Width 200 %` case (wet RMS up about `+4 dB`) no longer exceeds `0 dBFS`. With the gain at `0 dB` and the limiter inactive, the output is unchanged.
+- **Early / Late Balance + ER Size**: Early Reflections now have a balance (`0 - 100 %`, default `50 %`; `0 %` silences the ERs, `100 %` doubles their level) and a size factor (`0.5 - 2.0x`, default `1.0x`) that scales the four tap delays (`5 / 11 / 19 / 29 ms`). The ER Amount `0 %` bypass is unchanged.
+- **A/B Slots + Mix Lock**: two A/B slots save and recall the full state (A/B buttons in the visualizer header), and Mix Lock keeps only Mix when switching presets. A/B recall restores state silently (no host notification), like the v1.3.2 L4 restore rule; preset changes still notify the host as before.
 
 - **Shared Sidechain Gate & Ducking**
   - Peak envelope follower (Attack: `1.0 ms`, Release: `50.0 ms`) shared by both the gate and the ducker.
   - 3-state gate (`OPEN`, `HOLD`, `SHUT`) with `-3.0 dB` hysteresis and `1.5 ms` re-open smoothing.
   - Tempo-synced hold duration (`1/32`, `1/16`, `1/8`, `1/4`, `1/16T`, `1/8D`) via DAW `AudioPlayHead` (falls back to `120.0 BPM` when unavailable) or free time in milliseconds.
-  - Fixed-threshold reverb ducker (`-36.0 dB` threshold, Attack: `2.0 ms`, Release: `80.0 ms`).
+  - Reverb ducker with adjustable threshold (`-60 - 0 dB`, default `-36.0 dB`), ratio (`1 - 10`, default `1`), and release (`10 - 500 ms`, default `80.0 ms`); Attack is fixed at `2.0 ms`.
 - **Real-Time Audio Safety**
   - Delay buffers are pre-allocated up to `192 kHz` during `prepareToPlay()`. No dynamic memory allocation occurs on the audio thread.
   - Continuous parameters use `5.0 ms` smoothing and fractional delay lines use linear interpolation.
@@ -110,7 +119,7 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 | `gate_rel` | Gate Rel | `5.0 - 300.0 ms` | `30.0 ms` | Gate release time after hold expires |
 | `duck_amount` | Ducking | `0.0 - 100.0 %` | `0.0 %` | Attenuation depth applied to wet signal during dry input |
 | `lofi_enabled` | Lo-Fi Feedback | `OFF`, `ON` | `OFF` | Applies sample-rate reduction and bit quantization inside the feedback loop |
-| `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal. Note: there is no output limiter, so at `200 %` with uncorrelated L/R the wet RMS rises by about `+4 dB` and can exceed `0 dBFS` |
+| `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal. At `200 %` with uncorrelated L/R the wet RMS rises by about `+4 dB`; the output limiter (default `ON`, ceiling `-0.2 dBFS`) keeps it below `0 dBFS` |
 | `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/Wet balance |
 | `mod_depth` | Mod Depth | `0.0 - 100.0 %` | `0.0 %` | `MOD` mode only: depth of the 0.3 Hz delay-length modulation (0 to ~8 samples) |
 | `shim_amount` | Shimmer Amount | `0.0 - 100.0 %` | `0.0 %` | `SHIMMER` mode only: amount of pitch-shifted signal fed back into the FDN. The effective gain is capped at long decays to keep the feedback loop stable, so the effect is subtler at long Decay values |
@@ -127,6 +136,13 @@ Not fixed, by design: **L2** (mono-only tracks cannot load the plugin — stereo
 | `freeze` | Freeze | `OFF`, `ON` | `OFF` | Hold the tail already in the core (FDN / Schroeder cores; ignored in `CONV`) |
 | `duck_mode` | Duck Mode | `Single`, `2-Stage` | `Single` | `2-Stage` adds a second duck and extra widening while ducking is active |
 | `lr_delay` | L/R Delay | `0.0 - 40.0 ms` | `0.0 ms` | Right Wet channel delay offset (stereo offset / doubling) |
+| `duck_thresh` | Duck Thresh | `-60.0 - 0.0 dB` | `-36.0 dB` | Ducker threshold (v1.4.0) |
+| `duck_ratio` | Duck Ratio | `1.0 - 10.0` | `1.0` | Ducker ratio; `1` reproduces the old behaviour (v1.4.0) |
+| `duck_release` | Duck Release | `10.0 - 500.0 ms` | `80.0 ms` | Ducker release time (v1.4.0) |
+| `out_gain` | Out Gain | `-24.0 - +12.0 dB` | `0.0 dB` | Output gain, applied after Mix (v1.4.0) |
+| `out_limit` | Out Limiter | `OFF`, `ON` | `ON` | Soft limiter at `-0.2 dBFS` ceiling on the output (v1.4.0) |
+| `er_balance` | ER Balance | `0.0 - 100.0 %` | `50.0 %` | Early / Late balance; `0 %` silences the ERs, `100 %` doubles their level (v1.4.0) |
+| `er_size` | ER Size | `0.5 - 2.0x` | `1.0x` | Scales the four ER tap delays (`5 / 11 / 19 / 29 ms`) (v1.4.0) |
 
 ---
 

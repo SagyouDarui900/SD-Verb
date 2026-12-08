@@ -296,6 +296,8 @@ private:
  *
  * EarlyReflections: four fixed taps (5 / 11 / 19 / 29 ms) mixed into the Wet
  * signal. Amount 0% is a true bypass (no taps, no level change).
+ * v1.4.0: ER/Late balance (0-100%, 50% = unchanged) and ER size
+ * (tap-delay scale 0.5-2.0x, 1.0 = unchanged).
  *
  * WetDelayLR: delays only the right Wet channel by 0-40 ms (L/R delay
  * offset / doubling; ~20 ms is the wiki guideline). Delay 0 ms is a bypass.
@@ -388,7 +390,15 @@ struct EarlyReflections
         tapR.reset();
     }
 
-    SDVERB_FORCE_INLINE void process(float inL, float inR, float amountPercent, float& outL, float& outR) noexcept
+    // v1.4.0: balance (ER/Late balance) and size (tap-delay scale).
+    // balance scales the ER level relative to the late tail: 50% is a
+    // factor of 1.0 (unchanged sound), 0% silences the ERs, 100%
+    // doubles them. size multiplies the four tap delays (5/11/19/29 ms
+    // x 0.5-2.0, i.e. up to 58 ms); the delay lines are sized for
+    // 64 ms at the maximum sample rate, so the longest tap still fits.
+    SDVERB_FORCE_INLINE void process(float inL, float inR, float amountPercent,
+                                     float balancePercent, float sizeFactor,
+                                     float& outL, float& outR) noexcept
     {
         const float amt = std::clamp(amountPercent * 0.01f, 0.0f, 1.0f);
         if (amt <= 0.0f)
@@ -404,16 +414,25 @@ struct EarlyReflections
         }
         tapL.push(inL);
         tapR.push(inR);
+        const float size = std::clamp(sizeFactor, 0.5f, 2.0f);
         float sumL = 0.0f, sumR = 0.0f;
         for (int i = 0; i < 4; ++i)
         {
-            const float d = kTapMs[static_cast<size_t>(i)] * 0.001f * static_cast<float>(sampleRate);
+            const float d = kTapMs[static_cast<size_t>(i)] * size * 0.001f * static_cast<float>(sampleRate);
             sumL += kTapGain[static_cast<size_t>(i)] * tapL.readLinear(d);
             sumR += kTapGain[static_cast<size_t>(i)] * tapR.readLinear(d);
         }
-        // Overall 0.5 keeps the summed taps below the direct wet level
-        outL = 0.5f * amt * sumL;
-        outR = 0.5f * amt * sumR;
+        // Overall 0.5 keeps the summed taps below the direct wet level;
+        // balance/50 is 1.0 at the 50% default, so the sound is unchanged.
+        const float bal = std::clamp(balancePercent * 0.01f, 0.0f, 1.0f) * 2.0f;
+        outL = 0.5f * amt * bal * sumL;
+        outR = 0.5f * amt * bal * sumR;
+    }
+
+    // Backwards-compatible overload: balance 50%, size 1.0 (v1.3.x sound).
+    SDVERB_FORCE_INLINE void process(float inL, float inR, float amountPercent, float& outL, float& outR) noexcept
+    {
+        process(inL, inR, amountPercent, 50.0f, 1.0f, outL, outR);
     }
 
 private:

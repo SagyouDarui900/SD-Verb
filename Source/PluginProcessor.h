@@ -100,6 +100,24 @@ public:
     int getSavedThemeId() const noexcept { return savedThemeIdAtomic.load(std::memory_order_relaxed); }
     void setSavedThemeId(int themeId) noexcept { savedThemeIdAtomic.store(themeId, std::memory_order_relaxed); }
 
+    // --- v1.4.0: A/B slots and Mix lock (editor-driven, not part of the
+    // saved state). Slots hold full APVTS snapshots (copyState /
+    // replaceState, the same mechanism SD-Blast uses). recallAbSlot
+    // notifies the host for changed parameters, exactly like a preset
+    // change; it is a deliberate user gesture, not a state restore
+    // (the L4 silent-restore rule applies to setStateInformation only).
+    void storeAbSlot(int slot);
+    void recallAbSlot(int slot);
+    int getAbActiveSlot() const noexcept { return abActiveSlot; }
+    bool hasAbSlot(int slot) const noexcept;
+    void setMixLock(bool locked) noexcept { mixLockAtomic.store(locked, std::memory_order_relaxed); }
+    bool getMixLock() const noexcept { return mixLockAtomic.load(std::memory_order_relaxed); }
+    // Applies a factory program, keeping the current Mix value when
+    // Mix lock is on (the Mix is restored with host notification, as a
+    // deliberate user edit). Host-driven program changes should keep
+    // calling setCurrentProgram() directly (no Mix lock).
+    void applyProgramWithMixLock(int index);
+
     // --- Convolution (CONV mode) ---
     // Loads a user IR file (WAV/AIFF/FLAC, truncated to kMaxUserIrSeconds).
     // On success the IR source is stored, ir_select is set to "User File",
@@ -140,13 +158,25 @@ private:
     static constexpr float kShimRatios[3] = { 2.0f, 1.498307f, 2.996614f };
     static constexpr float kSilenceThreshold = 3.16227766e-5f; // -90 dB
 
-    // Shared per-sample post-core: gate/ducker -> width -> mix -> scope -> silence.
-    // Used by both the FDN/Schroeder loop and the convolution path.
+    // Shared per-sample post-core: gate/ducker -> width -> mix -> scope
+    // -> silence. Used by both the FDN/Schroeder loop and the
+    // convolution path. Output gain / limiter are NOT done here: they
+    // run in applyOutputStage() as a separate pass over the finished
+    // block, so this inlined hot loop keeps its v1.3.2 shape and speed.
     inline sdverb::GateDucker::ProcessResult processPostCore(
         float dryL, float dryR, float wetL, float wetR,
         bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
         float width, float mix, bool isPlaying, float& outL, float& outR,
-        int duckMode = 0, float lrDelayMs = 0.0f);
+        int duckMode = 0, float lrDelayMs = 0.0f,
+        float duckThreshDb = -36.0f, float duckRatio = 1.0f,
+        float duckReleaseMs = 80.0f);
+
+    // v1.4.0 output stage (separate pass over the finished block or
+    // chunk): output gain (linear, from the smoother) + soft limiter
+    // (ceiling -0.2 dBFS, stereo-linked). Runs after processPostCore,
+    // so the sample order and the limiter state evolution are exactly
+    // as if it ran per sample inside the loop.
+    void applyOutputStage(float* outL, float* outR, int numSamples, bool outLimitOn);
 
     // Timer: rebuilds the convolution IR when a relevant parameter changed
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source).
@@ -178,6 +208,14 @@ private:
     std::atomic<float>* gateRateParam    = nullptr;
     std::atomic<float>* gateRelParam     = nullptr;
     std::atomic<float>* duckAmountParam  = nullptr;
+    // v1.4.0 parameters (appended; existing parameter order is unchanged)
+    std::atomic<float>* duckThreshParam  = nullptr;
+    std::atomic<float>* duckRatioParam   = nullptr;
+    std::atomic<float>* duckReleaseParam = nullptr;
+    std::atomic<float>* outGainParam     = nullptr;
+    std::atomic<float>* outLimitParam    = nullptr;
+    std::atomic<float>* erBalanceParam   = nullptr;
+    std::atomic<float>* erSizeParam      = nullptr;
     std::atomic<float>* lofiEnabledParam = nullptr;
     std::atomic<float>* widthParam       = nullptr;
     std::atomic<float>* mixParam         = nullptr;
@@ -225,6 +263,7 @@ private:
     juce::SmoothedValue<float> wetMidSmooth;
     juce::SmoothedValue<float> erAmountSmooth;
     juce::SmoothedValue<float> lrDelaySmooth;
+    juce::SmoothedValue<float> outGainSmooth;
 
     // DSP engines
     sdverb::FdnReverb reverbEngine;
@@ -287,6 +326,25 @@ private:
     std::atomic<double> lastBpmAtomic { 120.0 };
     std::atomic<int> savedThemeIdAtomic { 0 };
     std::atomic<int> currentProgramAtomic { 0 };
+
+    // v1.4.0 output limiter (stereo-linked, soft): ceiling -0.2 dBFS.
+    // Gain reduction is smoothed (1 ms attack / 100 ms release) and a
+    // hard clamp guarantees no sample exceeds the ceiling.
+    static constexpr float kOutCeilingDb = -0.2f;
+    float outLimGain = 1.0f;
+    float outLimAttackAlpha = 0.99f;
+    float outLimReleaseAlpha = 0.999f;
+    // Linear ceiling, computed once in prepareToPlay (the per-sample
+    // path must not call std::pow: two powf calls per sample cost
+    // ~28 ms per 10 s of audio, measured 2026-12-08).
+    float outLimCeilingLin = 1.0f;
+
+    // v1.4.0 A/B slots (processor-held, not saved in the state) and
+    // Mix lock. A slot is valid once storeAbSlot has filled it.
+    juce::ValueTree abSlotA;
+    juce::ValueTree abSlotB;
+    int abActiveSlot = 0;
+    std::atomic<bool> mixLockAtomic { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SDVerbAudioProcessor)
 };

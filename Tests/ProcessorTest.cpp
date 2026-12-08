@@ -1,10 +1,13 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <random>
+#include <utility>
 
 #include "../Source/PluginProcessor.h"
 #include "dsp/FactoryPresets.h"
@@ -96,6 +99,13 @@ void testPresets()
         CHECK(p.erAmount >= 0.0f && p.erAmount <= 100.0f);
         CHECK(p.duckMode >= 0 && p.duckMode <= 1);
         CHECK(p.lrDelay >= 0.0f && p.lrDelay <= 40.0f);
+        // v1.4.0 preset fields (all default to the old behaviour)
+        CHECK(p.duckThresh >= -60.0f && p.duckThresh <= 0.0f);
+        CHECK(p.duckRatio >= 1.0f && p.duckRatio <= 10.0f);
+        CHECK(p.duckRelease >= 10.0f && p.duckRelease <= 500.0f);
+        CHECK(p.outGain >= -24.0f && p.outGain <= 12.0f);
+        CHECK(p.erBalance >= 0.0f && p.erBalance <= 100.0f);
+        CHECK(p.erSize >= 0.5f && p.erSize <= 2.0f);
     }
 
     // One factory preset per mode (DENSE 0, METAL 1, PLATE 2, MOD 3, SHIMMER 4, SPRING 5, CONV 6)
@@ -149,6 +159,13 @@ void testPresets()
         checkNear(getPlain(proc, "freeze"), p.freeze ? 1.0f : 0.0f, 0.5f, "freeze");
         checkNear(getPlain(proc, "duck_mode"), static_cast<float>(p.duckMode), 0.5f, "duck_mode");
         checkNear(getPlain(proc, "lr_delay"), p.lrDelay, 0.02f, "lr_delay");
+        checkNear(getPlain(proc, "duck_thresh"), p.duckThresh, 0.02f, "duck_thresh");
+        checkNear(getPlain(proc, "duck_ratio"), p.duckRatio, 0.02f, "duck_ratio");
+        checkNear(getPlain(proc, "duck_release"), p.duckRelease, 0.02f, "duck_release");
+        checkNear(getPlain(proc, "out_gain"), p.outGain, 0.02f, "out_gain");
+        checkNear(getPlain(proc, "out_limit"), p.outLimit ? 1.0f : 0.0f, 0.5f, "out_limit");
+        checkNear(getPlain(proc, "er_balance"), p.erBalance, 0.02f, "er_balance");
+        checkNear(getPlain(proc, "er_size"), p.erSize, 0.02f, "er_size");
     }
 
     std::cout << "  [OK] 17 factory presets: values in range and applied correctly\n";
@@ -492,6 +509,15 @@ void testEditor()
         setParam(proc, "mod_depth", 50.0f);
         setParam(proc, "shim_amount", 50.0f);
         setParam(proc, "shim_interval", 1.0f);
+        // v1.4.0: exercise the new knobs / buttons through the editor
+        setParam(proc, "duck_thresh", -20.0f);
+        setParam(proc, "duck_ratio", 3.0f);
+        setParam(proc, "duck_release", 150.0f);
+        setParam(proc, "out_gain", 3.0f);
+        setParam(proc, "out_limit", 0.0f);
+        setParam(proc, "er_balance", 70.0f);
+        setParam(proc, "er_size", 1.5f);
+        proc.setMixLock(algo % 2 == 0);
         // Let the editor's timer / parameter callbacks run briefly
         juce::Thread::sleep(20);
     }
@@ -1105,6 +1131,452 @@ void testV132Fixes()
 
     std::cout << "  [OK] v1.3.2: M1 immediate Manual BPM, L1 2000 ms pre-delay cap, L4 silent restore\n";
 }
+
+// --- v1.4.0 "light 4" tests -------------------------------------------
+
+struct BurstResult
+{
+    float peak = 0.0f;
+    double rms = 0.0;
+};
+
+// Runs `seconds` of a constant level through the processor with the
+// given parameter overrides (applied before prepareToPlay) and measures
+// the peak / RMS of the last half of the output.
+BurstResult runConstantBurst(const std::vector<std::pair<const char*, float>>& overrides,
+                             float level, float seconds)
+{
+    SDVerbAudioProcessor proc;
+    for (const auto& [id, v] : overrides)
+        setParam(proc, id, v);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    const int total = static_cast<int>(seconds * kSampleRate);
+    const int measureFrom = total / 2;
+    float peak = 0.0f;
+    double sumSq = 0.0;
+    int count = 0;
+    int done = 0;
+    while (done < total)
+    {
+        const int n = std::min(512, total - done);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < n; ++i)
+                buf.setSample(ch, i, level);
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+        if (done + n > measureFrom)
+        {
+            const int start = std::max(0, measureFrom - done);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                for (int i = start; i < n; ++i)
+                {
+                    const float s = buf.getSample(ch, i);
+                    peak = std::max(peak, std::abs(s));
+                    sumSq += static_cast<double>(s) * s;
+                    ++count;
+                }
+            }
+        }
+        done += n;
+    }
+    BurstResult r;
+    r.peak = peak;
+    r.rms = std::sqrt(sumSq / std::max(1, count));
+    proc.releaseResources();
+    return r;
+}
+
+void testV140OutputLimiterGain()
+{
+    const float kCeiling = 0.977237f; // -0.2 dBFS
+    // Mix 0%: the output is the dry signal, so the limiter is tested
+    // on a plain constant level.
+    {
+        const auto r = runConstantBurst({ { "mix", 0.0f }, { "out_limit", 1.0f } }, 1.2f, 1.0f);
+        CHECK(r.peak <= kCeiling + 1e-3f);
+        std::cout << "  limiter ON, 1.2 DC -> peak=" << r.peak << " (ceiling " << kCeiling << ")\n";
+    }
+    {
+        const auto r = runConstantBurst({ { "mix", 0.0f }, { "out_limit", 0.0f } }, 1.2f, 1.0f);
+        CHECK(std::abs(r.peak - 1.2f) < 0.01f);
+        std::cout << "  limiter OFF, 1.2 DC -> peak=" << r.peak << "\n";
+    }
+    // Output gain +12 dB on a 0.5 DC signal would reach 1.99 without
+    // the limiter; with it, the output is clamped at the ceiling.
+    {
+        const auto r = runConstantBurst({ { "mix", 0.0f }, { "out_gain", 12.0f }, { "out_limit", 1.0f } }, 0.5f, 1.0f);
+        CHECK(r.peak <= kCeiling + 1e-3f);
+        std::cout << "  out_gain +12dB + limiter, 0.5 DC -> peak=" << r.peak << "\n";
+    }
+    {
+        const auto r = runConstantBurst({ { "mix", 0.0f }, { "out_gain", 12.0f }, { "out_limit", 0.0f } }, 0.5f, 1.0f);
+        CHECK(std::abs(r.peak - 0.5f * 3.9810717f) < 0.02f);
+        std::cout << "  out_gain +12dB, limiter OFF, 0.5 DC -> peak=" << r.peak << "\n";
+    }
+    // Output gain -24 dB scales the signal down
+    {
+        const auto r = runConstantBurst({ { "mix", 0.0f }, { "out_gain", -24.0f } }, 0.5f, 1.0f);
+        CHECK(std::abs(r.peak - 0.5f * 0.0630957f) < 0.002f);
+        std::cout << "  out_gain -24dB, 0.5 DC -> peak=" << r.peak << "\n";
+    }
+
+    std::cout << "  [OK] v1.4.0 output limiter clamps at -0.2 dBFS, output gain -24..+12 dB\n";
+}
+
+// Impulse window energy through the full processor, with the given
+// parameter overrides. The ER contribution is isolated by comparing
+// er_balance 0% against 100%. Runs at 48 kHz so all ER tap delays
+// (5/11/19/29 ms, and their 0.5x / 2.0x scalings) land on integer
+// sample positions; at 44.1 kHz the fractional delays split an
+// impulse across two samples and the energy comparison between sizes
+// becomes unreliable (see V140Light4Test).
+double runImpulseWindowEnergyV140(const std::vector<std::pair<const char*, float>>& overrides,
+                                  float t0Ms, float t1Ms)
+{
+    constexpr double kRate = 48000.0;
+    SDVerbAudioProcessor proc;
+    for (const auto& [id, v] : overrides)
+        setParam(proc, id, v);
+    proc.prepareToPlay(kRate, 512);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    const int total = static_cast<int>(0.5 * kRate);
+    double energy = 0.0;
+    int done = 0;
+    while (done < total)
+    {
+        const int n = std::min(512, total - done);
+        buf.clear();
+        if (done == 0)
+        {
+            buf.setSample(0, 0, 1.0f);
+            buf.setSample(1, 0, 1.0f);
+        }
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+        for (int i = 0; i < n; ++i)
+        {
+            const float tMs = static_cast<float>(done + i) / static_cast<float>(kRate) * 1000.0f;
+            if (tMs >= t0Ms && tMs < t1Ms)
+            {
+                const float l = buf.getSample(0, i);
+                const float r = buf.getSample(1, i);
+                energy += static_cast<double>(l) * l + static_cast<double>(r) * r;
+            }
+        }
+        done += n;
+    }
+    proc.releaseResources();
+    return energy;
+}
+
+void testV140ErBalanceSize()
+{
+    const std::vector<std::pair<const char*, float>> base = {
+        { "algo", 0.0f }, { "mix", 100.0f }, { "decay", 0.8f }, { "size", 50.0f },
+        { "damping", 0.0f }, { "er_amount", 100.0f }, { "predelay", 0.0f },
+    };
+    auto with = [&base](const std::vector<std::pair<const char*, float>>& extra)
+    {
+        auto v = base;
+        v.insert(v.end(), extra.begin(), extra.end());
+        return v;
+    };
+
+    // ER contribution = balance 100% minus balance 0% (same FDN tail)
+    const double early0 = runImpulseWindowEnergyV140(with({ { "er_balance", 0.0f }, { "er_size", 1.0f } }), 0.0f, 35.0f);
+    const double early100 = runImpulseWindowEnergyV140(with({ { "er_balance", 100.0f }, { "er_size", 1.0f } }), 0.0f, 35.0f);
+    const double erEarly1 = early100 - early0;
+    CHECK(erEarly1 > 0.0);
+    std::cout << "  ER size 1.0, early window: balance 0=" << early0 << " 100=" << early100 << "\n";
+
+    const double late0 = runImpulseWindowEnergyV140(with({ { "er_balance", 0.0f }, { "er_size", 1.0f } }), 35.0f, 100.0f);
+    const double late100 = runImpulseWindowEnergyV140(with({ { "er_balance", 100.0f }, { "er_size", 1.0f } }), 35.0f, 100.0f);
+    const double erLate1 = late100 - late0;
+    // Size 1.0: all taps (5/11/19/29 ms) are inside the early window
+    CHECK(erLate1 <= 0.01 * std::max(1.0, erEarly1));
+
+    // Size 2.0: taps at 10/22/38/58 ms move energy into the late window
+    const double early0b = runImpulseWindowEnergyV140(with({ { "er_balance", 0.0f }, { "er_size", 2.0f } }), 0.0f, 35.0f);
+    const double early100b = runImpulseWindowEnergyV140(with({ { "er_balance", 100.0f }, { "er_size", 2.0f } }), 0.0f, 35.0f);
+    const double erEarly2 = early100b - early0b;
+    const double late0b = runImpulseWindowEnergyV140(with({ { "er_balance", 0.0f }, { "er_size", 2.0f } }), 35.0f, 100.0f);
+    const double late100b = runImpulseWindowEnergyV140(with({ { "er_balance", 100.0f }, { "er_size", 2.0f } }), 35.0f, 100.0f);
+    const double erLate2 = late100b - late0b;
+    CHECK(erEarly2 < erEarly1);
+    CHECK(erLate2 > 0.0);
+    std::cout << "  ER size 2.0, early ER=" << erEarly2 << " late ER=" << erLate2 << "\n";
+
+    std::cout << "  [OK] v1.4.0 ER balance / size change the ER amount and timing\n";
+}
+
+void testV140AbMixLock()
+{
+    SDVerbAudioProcessor proc;
+    proc.prepareToPlay(kSampleRate, 512);
+
+    setParam(proc, "mix", 30.0f);
+    setParam(proc, "size", 50.0f);
+    proc.storeAbSlot(0);
+    setParam(proc, "mix", 80.0f);
+    setParam(proc, "size", 70.0f);
+    proc.storeAbSlot(1);
+
+    proc.recallAbSlot(0);
+    checkNear(getPlain(proc, "mix"), 30.0f, 0.02f, "A/B slot A mix");
+    checkNear(getPlain(proc, "size"), 50.0f, 0.02f, "A/B slot A size");
+    proc.recallAbSlot(1);
+    checkNear(getPlain(proc, "mix"), 80.0f, 0.02f, "A/B slot B mix");
+    checkNear(getPlain(proc, "size"), 70.0f, 0.02f, "A/B slot B size");
+    CHECK(proc.hasAbSlot(0) && proc.hasAbSlot(1));
+
+    // Mix lock: switching presets keeps Mix, changes the rest
+    setParam(proc, "mix", 55.0f);
+    proc.setMixLock(true);
+    proc.applyProgramWithMixLock(0); // Default: mix 30, size 35
+    checkNear(getPlain(proc, "mix"), 55.0f, 0.02f, "Mix lock keeps Mix");
+    checkNear(getPlain(proc, "size"), 35.0f, 0.02f, "Mix lock still applies preset size");
+    proc.setMixLock(false);
+    proc.applyProgramWithMixLock(1); // "Cathedral": mix 28
+    checkNear(getPlain(proc, "mix"), 28.0f, 0.02f, "Mix lock off applies preset mix");
+
+    proc.releaseResources();
+    std::cout << "  [OK] v1.4.0 A/B slots save/recall, Mix lock keeps Mix on preset change\n";
+}
+
+void testV140LegacyStateDefaults()
+{
+    SDVerbAudioProcessor proc;
+    proc.prepareToPlay(kSampleRate, 512);
+
+    // Move all new parameters away from their defaults, save the state,
+    // then delete the new PARAM entries (as an old saved state would
+    // lack them) and restore.
+    setParam(proc, "duck_thresh", -10.0f);
+    setParam(proc, "duck_ratio", 5.0f);
+    setParam(proc, "duck_release", 200.0f);
+    setParam(proc, "out_gain", 6.0f);
+    setParam(proc, "out_limit", 0.0f);
+    setParam(proc, "er_balance", 80.0f);
+    setParam(proc, "er_size", 1.5f);
+
+    juce::MemoryBlock mb;
+    proc.getStateInformation(mb);
+    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(mb.getData(), static_cast<int>(mb.getSize())));
+    CHECK(xml != nullptr);
+    static const char* kNewIds[] = { "duck_thresh", "duck_ratio", "duck_release", "out_gain",
+                                     "out_limit", "er_balance", "er_size" };
+    for (const char* id : kNewIds)
+    {
+        if (auto* el = xml->getChildByAttribute("id", id))
+            xml->removeChildElement(el, true);
+    }
+    juce::MemoryBlock mb2;
+    juce::AudioProcessor::copyXmlToBinary(*xml, mb2);
+    proc.setStateInformation(mb2.getData(), static_cast<int>(mb2.getSize()));
+
+    checkNear(getPlain(proc, "duck_thresh"), -36.0f, 0.02f, "legacy duck_thresh default");
+    checkNear(getPlain(proc, "duck_ratio"), 1.0f, 0.02f, "legacy duck_ratio default");
+    checkNear(getPlain(proc, "duck_release"), 80.0f, 0.02f, "legacy duck_release default");
+    checkNear(getPlain(proc, "out_gain"), 0.0f, 0.02f, "legacy out_gain default");
+    checkNear(getPlain(proc, "out_limit"), 1.0f, 0.5f, "legacy out_limit default");
+    checkNear(getPlain(proc, "er_balance"), 50.0f, 0.02f, "legacy er_balance default");
+    checkNear(getPlain(proc, "er_size"), 1.0f, 0.02f, "legacy er_size default");
+
+    proc.releaseResources();
+    std::cout << "  [OK] v1.4.0 legacy state without new parameters restores defaults\n";
+}
+
+// Noise-burst peak/RMS through the processor, used to check that the
+// new parameters at their defaults leave the sound unchanged.
+BurstResult runNoiseBurstV140(const std::vector<std::pair<const char*, float>>& overrides)
+{
+    SDVerbAudioProcessor proc;
+    for (const auto& [id, v] : overrides)
+        setParam(proc, id, v);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    juce::AudioBuffer<float> buf(2, 512);
+    const int total = static_cast<int>(2.0 * kSampleRate);
+    float peak = 0.0f;
+    double sumSq = 0.0;
+    int count = 0;
+    int done = 0;
+    while (done < total)
+    {
+        const int n = std::min(512, total - done);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < n; ++i)
+                buf.setSample(ch, i, dist(rng));
+        juce::MidiBuffer midi;
+        proc.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                const float s = buf.getSample(ch, i);
+                peak = std::max(peak, std::abs(s));
+                sumSq += static_cast<double>(s) * s;
+                ++count;
+            }
+        }
+        done += n;
+    }
+    proc.releaseResources();
+    BurstResult r;
+    r.peak = peak;
+    r.rms = std::sqrt(sumSq / std::max(1, count));
+    return r;
+}
+
+void testV140PresetSoundUnchanged()
+{
+    const std::vector<std::pair<const char*, float>> base = {
+        { "algo", 0.0f }, { "mix", 100.0f }, { "decay", 0.8f }, { "size", 50.0f },
+        { "damping", 0.0f }, { "er_amount", 50.0f }, { "predelay", 0.0f },
+    };
+    const auto plain = runNoiseBurstV140(base);
+    std::vector<std::pair<const char*, float>> withDefaults = base;
+    withDefaults.insert(withDefaults.end(), {
+        { "duck_thresh", -36.0f }, { "duck_ratio", 1.0f }, { "duck_release", 80.0f },
+        { "out_gain", 0.0f }, { "out_limit", 1.0f }, { "er_balance", 50.0f }, { "er_size", 1.0f },
+    });
+    const auto withNew = runNoiseBurstV140(withDefaults);
+    std::cout << "  noise burst plain peak=" << plain.peak << " rms=" << plain.rms
+              << " | with new params at defaults peak=" << withNew.peak << " rms=" << withNew.rms << "\n";
+    CHECK(withNew.peak == plain.peak);
+    CHECK(withNew.rms == plain.rms);
+
+    // Same check through a factory preset: two fresh processors, both
+    // on the Default preset, one with the new parameters explicitly at
+    // their defaults, must produce identical output for the same input.
+    // (Fresh processors: re-applying a preset on the same processor
+    // would leave the first run's tail in the delay lines.)
+    const auto runDefaultPreset = [](const std::vector<std::pair<const char*, float>>& extra)
+    {
+        SDVerbAudioProcessor proc;
+        proc.prepareToPlay(kSampleRate, 512);
+        proc.setCurrentProgram(0);
+        for (const auto& [id, v] : extra)
+            setParam(proc, id, v);
+        std::mt19937 rng(12345);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        juce::AudioBuffer<float> buf(2, 512);
+        const int total = static_cast<int>(2.0 * kSampleRate);
+        float peak = 0.0f;
+        double sumSq = 0.0;
+        int count = 0;
+        int done = 0;
+        while (done < total)
+        {
+            const int n = std::min(512, total - done);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < n; ++i)
+                    buf.setSample(ch, i, dist(rng));
+            juce::MidiBuffer midi;
+            proc.processBlock(buf, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < n; ++i)
+                {
+                    const float s = buf.getSample(ch, i);
+                    peak = std::max(peak, std::abs(s));
+                    sumSq += static_cast<double>(s) * s;
+                    ++count;
+                }
+            done += n;
+        }
+        proc.releaseResources();
+        BurstResult r;
+        r.peak = peak;
+        r.rms = std::sqrt(sumSq / std::max(1, count));
+        return r;
+    };
+    const auto p1 = runDefaultPreset({});
+    const auto p2 = runDefaultPreset({
+        { "duck_thresh", -36.0f }, { "duck_ratio", 1.0f }, { "duck_release", 80.0f },
+        { "out_gain", 0.0f }, { "out_limit", 1.0f }, { "er_balance", 50.0f }, { "er_size", 1.0f },
+    });
+    std::cout << "  Default preset noise peak=" << p1.peak << " rms=" << p1.rms
+              << " | with new params at defaults peak=" << p2.peak << " rms=" << p2.rms << "\n";
+    CHECK(p2.peak == p1.peak);
+    CHECK(p2.rms == p1.rms);
+
+    std::cout << "  [OK] v1.4.0 existing presets sound unchanged at defaults\n";
+}
+
+// Time a processBlock run over `seconds` of noise (or silence) and
+// return the elapsed milliseconds.
+double timeProcessV140(const std::vector<std::pair<const char*, float>>& overrides,
+                       float seconds, bool silence)
+{
+    SDVerbAudioProcessor proc;
+    for (const auto& [id, v] : overrides)
+        setParam(proc, id, v);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    const int total = static_cast<int>(seconds * kSampleRate);
+    // Warm up (smoothers, caches) outside the measurement
+    {
+        const int n = 512;
+        buf.clear();
+        proc.processBlock(buf, midi);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    int done = 0;
+    while (done < total)
+    {
+        const int n = std::min(512, total - done);
+        if (silence)
+            buf.clear();
+        else
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < n; ++i)
+                    buf.setSample(ch, i, dist(rng));
+        proc.processBlock(buf, midi);
+        done += n;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    proc.releaseResources();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+void testV140Cpu()
+{
+    const std::vector<std::pair<const char*, float>> base = {
+        { "algo", 0.0f }, { "mix", 100.0f }, { "decay", 0.8f }, { "size", 50.0f },
+        { "damping", 0.0f }, { "er_amount", 50.0f },
+    };
+    const double msDefault = timeProcessV140(base, 5.0f, false);
+    std::vector<std::pair<const char*, float>> active = base;
+    active.insert(active.end(), {
+        { "duck_amount", 50.0f }, { "duck_thresh", -20.0f }, { "duck_ratio", 5.0f },
+        { "duck_release", 200.0f }, { "er_balance", 80.0f }, { "er_size", 1.5f },
+        { "out_gain", 6.0f }, { "width", 150.0f },
+    });
+    const double msActive = timeProcessV140(active, 5.0f, false);
+    const double msSilence = timeProcessV140(base, 5.0f, true);
+    std::cout << "  CPU DENSE 5 s noise: defaults=" << msDefault << " ms, new features active="
+              << msActive << " ms, silence=" << msSilence << " ms\n";
+    // Ratio assertions only for the timing (like the v1.3.1 test, which
+    // prints without asserting): absolute wall-clock bounds flake under
+    // load on a shared machine. Silence must still be faster than noise
+    // (the tail-silence fast path is intact).
+    CHECK(msActive < 2.0 * msDefault);
+    CHECK(msSilence < msDefault);
+    CHECK(msDefault < 400.0); // sanity bound only
+
+    std::cout << "  [OK] v1.4.0 CPU overhead of the new features is small, silence fast path intact\n";
+}
+
 } // namespace
 
 int main()
@@ -1122,6 +1594,12 @@ int main()
     testV130Integration();
     testV131Performance();
     testV132Fixes();
+    testV140OutputLimiterGain();
+    testV140ErBalanceSize();
+    testV140AbMixLock();
+    testV140LegacyStateDefaults();
+    testV140PresetSoundUnchanged();
+    testV140Cpu();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;

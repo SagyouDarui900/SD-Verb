@@ -75,10 +75,41 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         if (idx >= 0)
         {
             lastPresetIdx = idx;
-            audioProcessor.setCurrentProgram(idx);
+            // v1.4.0: route through the Mix-lock aware path so a locked
+            // Mix survives a preset change.
+            audioProcessor.applyProgramWithMixLock(idx);
             audioProcessor.updateHostDisplay(juce::AudioProcessor::ChangeDetails().withProgramChanged(true));
         }
     };
+
+    // v1.4.0: A/B slots (SD-Blast pattern: recalling A first saves the
+    // current state into B, and vice versa) and Mix lock.
+    abAButton.setToggleState(true, juce::dontSendNotification);
+    abAButton.setClickingTogglesState(true);
+    abAButton.onClick = [this]
+    {
+        audioProcessor.storeAbSlot(1);
+        audioProcessor.recallAbSlot(0);
+        lastAbSlot = 0;
+    };
+    addAndMakeVisible(abAButton);
+
+    abBButton.setClickingTogglesState(true);
+    abBButton.onClick = [this]
+    {
+        audioProcessor.storeAbSlot(0);
+        audioProcessor.recallAbSlot(1);
+        lastAbSlot = 1;
+    };
+    addAndMakeVisible(abBButton);
+
+    mixLockButton.setClickingTogglesState(true);
+    mixLockButton.onClick = [this]
+    {
+        audioProcessor.setMixLock(mixLockButton.getToggleState());
+        lastMixLock = mixLockButton.getToggleState();
+    };
+    addAndMakeVisible(mixLockButton);
 
     // Theme toggle buttons
     addAndMakeVisible(lightDarkButton);
@@ -242,6 +273,18 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
 
+    // v1.4.0 ducking parameters (row 3 of GATE & DUCKING, three across,
+    // so the text boxes are narrower than the usual 78 px)
+    setupKnob(duckThreshKnob, "duck_thresh", "D-THRESH",
+              [](double v) { return juce::String(v, 1) + " dB"; },
+              parseStandardUnitValue, 60);
+    setupKnob(duckRatioKnob, "duck_ratio", "D-RATIO",
+              [](double v) { return juce::String(v, 1) + " :1"; },
+              parseStandardUnitValue, 60);
+    setupKnob(duckReleaseKnob, "duck_release", "D-REL",
+              [](double v) { return juce::String(v, 1) + " ms"; },
+              parseStandardUnitValue, 60);
+
     // Column 3: TONE & MIX
     addAndMakeVisible(pdlySyncButton);
     pdlySyncButton.setClickingTogglesState(true);
@@ -268,6 +311,14 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " %"; },
               parseStandardUnitValue);
     setupKnob(mixKnob, "mix", "MIX",
+              [](double v) { return juce::String(v, 1) + " %"; },
+              parseStandardUnitValue);
+
+    // v1.4.0 output / ER parameters (row 3 of TONE & MIX)
+    setupKnob(outGainKnob, "out_gain", "OUT GAIN",
+              [](double v) { return juce::String(v, 1) + " dB"; },
+              parseStandardUnitValue);
+    setupKnob(erBalanceKnob, "er_balance", "ER BAL",
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
 
@@ -316,6 +367,15 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     setupKnob(lrDelayKnob, "lr_delay", "L/R DLY",
               [](double v) { return juce::String(v, 1) + " ms"; },
               parseStandardUnitValue);
+    setupKnob(erSizeKnob, "er_size", "ER SIZE",
+              [](double v) { return juce::String(v, 2) + " x"; },
+              parseStandardUnitValue);
+
+    // v1.4.0 output limiter toggle (bottom strip button row)
+    addAndMakeVisible(outLimitButton);
+    outLimitButton.setClickingTogglesState(true);
+    outLimitAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        audioProcessor.getAPVTS(), "out_limit", outLimitButton);
 
     // Listen to parameter changes for Shape Guide & Toggle labels
     for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
@@ -323,7 +383,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
                             "ir_select", "ir_reverse",
                             "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
-                            "er_amount", "freeze", "duck_mode", "lr_delay" })
+                            "er_amount", "freeze", "duck_mode", "lr_delay", "out_limit" })
     {
         audioProcessor.getAPVTS().addParameterListener(id, this);
     }
@@ -341,9 +401,11 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
                       &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
+                      &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
+                      &outGainKnob.slider, &erBalanceKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
-                      &erAmountKnob.slider, &lrDelayKnob.slider })
+                      &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
         sl->removeMouseListener(this);
     }
@@ -353,7 +415,7 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
                             "ir_select", "ir_reverse",
                             "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
-                            "er_amount", "freeze", "duck_mode", "lr_delay" })
+                            "er_amount", "freeze", "duck_mode", "lr_delay", "out_limit" })
     {
         audioProcessor.getAPVTS().removeParameterListener(id, this);
     }
@@ -362,10 +424,11 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
 
 void SDVerbAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String& paramId, const juce::String& name,
                                            std::function<juce::String(double)> textFormatter,
-                                           std::function<double(const juce::String&)> textParser)
+                                           std::function<double(const juce::String&)> textParser,
+                                           int textBoxWidth)
 {
     knob.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 78, 17);
+    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, textBoxWidth, 17);
     knob.slider.setComponentID(paramId);
     knob.slider.addMouseListener(this, true);
 
@@ -505,6 +568,9 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     const bool bpmHostOn = apvts.getRawParameterValue("bpm_host")->load() >= 0.5f;
     bpmHostButton.setButtonText(bpmHostOn ? "BPM: HOST" : "BPM: MANUAL");
 
+    const bool outLimitOn = apvts.getRawParameterValue("out_limit")->load() >= 0.5f;
+    outLimitButton.setButtonText(outLimitOn ? "LIMIT: ON" : "LIMIT: OFF");
+
     lastDecayVal    = apvts.getRawParameterValue("decay")->load();
     lastHoldVal     = apvts.getRawParameterValue("gate_hold")->load();
     lastHoldRateIdx = static_cast<int>(apvts.getRawParameterValue("gate_rate")->load());
@@ -558,9 +624,11 @@ void SDVerbAudioProcessorEditor::applyTheme()
     for (auto* lbl : { &sizeKnob.label, &decayKnob.label, &predelayKnob.label, &predelayRateKnob.label, &dampingKnob.label,
                        &modDepthKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &irSelectLabel,
                        &gateThreshKnob.label, &gateHoldKnob.label, &gateRateKnob.label, &gateRelKnob.label, &duckingKnob.label,
+                       &duckThreshKnob.label, &duckRatioKnob.label, &duckReleaseKnob.label,
                        &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label,
+                       &outGainKnob.label, &erBalanceKnob.label,
                        &bpmManualKnob.label, &wetHpfKnob.label, &wetLpfKnob.label, &wetMidKnob.label,
-                       &erAmountKnob.label, &lrDelayKnob.label })
+                       &erAmountKnob.label, &lrDelayKnob.label, &erSizeKnob.label })
     {
         lbl->setColour(juce::Label::textColourId, pal.textMain);
     }
@@ -568,9 +636,11 @@ void SDVerbAudioProcessorEditor::applyTheme()
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
                       &modDepthKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
+                      &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
+                      &outGainKnob.slider, &erBalanceKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
-                      &erAmountKnob.slider, &lrDelayKnob.slider })
+                      &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
         sl->setColour(juce::Slider::textBoxTextColourId, pal.textMain);
         sl->setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
@@ -600,6 +670,21 @@ void SDVerbAudioProcessorEditor::timerCallback()
     {
         lastPresetIdx = curProg;
         presetBox.setSelectedItemIndex(curProg, juce::dontSendNotification);
+    }
+
+    // v1.4.0: keep the A/B and Mix-lock buttons in sync with the processor
+    const int curAb = audioProcessor.getAbActiveSlot();
+    if (curAb != lastAbSlot)
+    {
+        lastAbSlot = curAb;
+        abAButton.setToggleState(curAb == 0, juce::dontSendNotification);
+        abBButton.setToggleState(curAb == 1, juce::dontSendNotification);
+    }
+    const bool curLock = audioProcessor.getMixLock();
+    if (curLock != lastMixLock)
+    {
+        lastMixLock = curLock;
+        mixLockButton.setToggleState(curLock, juce::dontSendNotification);
     }
 
     // Sync theme if processor state changed externally (e.g. preset load)
@@ -945,9 +1030,22 @@ void SDVerbAudioProcessorEditor::resized()
         const float guideW = juce::jmin(visW * 0.30f, visHf * 0.92f);
         const int scopeRight = sidebarW + juce::roundToInt(visW - guideW - 2.0f) - 6;
         const int scopeBadgeEnd = sidebarW + 6 + juce::roundToInt(juce::jmin(182.0f, visW - guideW - 14.0f));
-        const int comboW = juce::jlimit(110, 194, scopeRight - scopeBadgeEnd - 6);
+        // v1.4.0: reserve room for MIX LOCK (72px) + A/B (26px each) +
+        // gaps to the left of the preset selector.
+        const int abW = juce::roundToInt(26.0f * scaleX);
+        const int lockW = juce::roundToInt(72.0f * scaleX);
+        const int gap = juce::roundToInt(4.0f * scaleX);
+        const int reserveW = lockW + gap + abW + gap + abW + gap;
+        const int comboW = juce::jlimit(110, 194, scopeRight - scopeBadgeEnd - 6 - reserveW);
         const int comboH = juce::roundToInt(18.0f * scaleY);
-        presetBox.setBounds(scopeRight - comboW, juce::roundToInt(5.5f * scaleY), comboW, comboH);
+        const int comboY = juce::roundToInt(5.5f * scaleY);
+        int bx = scopeRight - comboW - reserveW;
+        mixLockButton.setBounds(bx, comboY, lockW, comboH);
+        bx += lockW + gap;
+        abAButton.setBounds(bx, comboY, abW, comboH);
+        bx += abW + gap;
+        abBButton.setBounds(bx, comboY, abW, comboH);
+        presetBox.setBounds(scopeRight - comboW, comboY, comboW, comboH);
     }
 
     // Sidebar Theme buttons at bottom
@@ -1014,7 +1112,7 @@ void SDVerbAudioProcessorEditor::resized()
         }
     }
 
-    // Column 2: GATE & DUCKING (2 toggle buttons + 2x2 knobs)
+    // Column 2: GATE & DUCKING (2 toggle buttons + 3 rows of knobs)
     {
         auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
@@ -1023,17 +1121,24 @@ void SDVerbAudioProcessorEditor::resized()
         holdSyncButton.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 2;
+        const int rowH = col.getHeight() / 3;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(gateThreshKnob, row1.removeFromLeft(halfW));
         placeKnob(gateHoldKnob,   row1);
         placeKnob(gateRateKnob,   row1);
-        placeKnob(gateRelKnob,    col.removeFromLeft(halfW));
-        placeKnob(duckingKnob,    col);
+        auto row2 = col.removeFromTop(rowH);
+        placeKnob(gateRelKnob,    row2.removeFromLeft(halfW));
+        placeKnob(duckingKnob,    row2);
+        // Row 3 (v1.4.0): ducking threshold / ratio / release, three across
+        auto row3 = col;
+        const int thirdW = row3.getWidth() / 3;
+        placeKnob(duckThreshKnob, row3.removeFromLeft(thirdW));
+        placeKnob(duckRatioKnob,  row3.removeFromLeft(thirdW));
+        placeKnob(duckReleaseKnob, row3);
     }
 
-    // Column 3: TONE & MIX (2 toggle buttons + 2x2 knobs aligned with other columns)
+    // Column 3: TONE & MIX (2 toggle buttons + 3 rows of knobs)
     {
         auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, colW, ctrlH).reduced(juce::roundToInt(4.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
@@ -1042,34 +1147,41 @@ void SDVerbAudioProcessorEditor::resized()
         lofiButton.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int rowH = col.getHeight() / 2;
+        const int rowH = col.getHeight() / 3;
         const int halfW = col.getWidth() / 2;
         auto row1 = col.removeFromTop(rowH);
         placeKnob(lowCutKnob,  row1.removeFromLeft(halfW));
         placeKnob(highCutKnob, row1);
-        placeKnob(widthKnob,   col.removeFromLeft(halfW));
-        placeKnob(mixKnob,     col);
+        auto row2 = col.removeFromTop(rowH);
+        placeKnob(widthKnob,   row2.removeFromLeft(halfW));
+        placeKnob(mixKnob,     row2);
+        // Row 3 (v1.4.0): output gain + ER balance
+        auto row3 = col;
+        placeKnob(outGainKnob,   row3.removeFromLeft(halfW));
+        placeKnob(erBalanceKnob, row3);
     }
 
-    // v1.3.0 bottom strip: buttons row + 6 knobs
+    // v1.3.0 bottom strip: buttons row + knobs (v1.4.0: 5 buttons, 7 knobs)
     {
         const int stripY = getHeight() - stripH - juce::roundToInt(6.0f * scaleY);
         auto strip = juce::Rectangle<int>(sidebarW, stripY, getWidth() - sidebarW, stripH)
                          .reduced(juce::roundToInt(4.0f * scaleX), 0);
         auto btnRow = strip.removeFromTop(juce::roundToInt(24.0f * scaleY));
-        const int quarterW = btnRow.getWidth() / 4;
-        freezeButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
-        decaySyncButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
-        bpmHostButton.setBounds(btnRow.removeFromLeft(quarterW).reduced(2, 0));
-        duckModeBox.setBounds(btnRow.reduced(2, 0));
+        const int fifthW = btnRow.getWidth() / 5;
+        freezeButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
+        decaySyncButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
+        bpmHostButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
+        duckModeBox.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
+        outLimitButton.setBounds(btnRow.reduced(2, 0));
         strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int knobW = strip.getWidth() / 6;
+        const int knobW = strip.getWidth() / 7;
         placeKnob(bpmManualKnob, strip.removeFromLeft(knobW));
         placeKnob(wetHpfKnob,    strip.removeFromLeft(knobW));
         placeKnob(wetLpfKnob,    strip.removeFromLeft(knobW));
         placeKnob(wetMidKnob,    strip.removeFromLeft(knobW));
         placeKnob(erAmountKnob,  strip.removeFromLeft(knobW));
-        placeKnob(lrDelayKnob,   strip);
+        placeKnob(lrDelayKnob,   strip.removeFromLeft(knobW));
+        placeKnob(erSizeKnob,    strip);
     }
 }
