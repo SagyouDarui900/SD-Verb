@@ -14,6 +14,11 @@ namespace sdverb
  * Custom rotary slider that supports:
  *  - Double-click: reset to default value (handled by Slider)
  *  - Shift + Double-click / Alt + Click: inline text entry without resetting value
+ *  - Shift + Drag: fine adjustment (10x drag distance for a full sweep).
+ *    JUCE has no Shift fine-drag for rotary sliders, so the drag
+ *    sensitivity is set at mouseDown time (before Slider records the
+ *    drag anchor) and restored on mouseUp. Shift pressed mid-drag
+ *    takes effect on the next drag.
  *  - Right-click: suppresses accidental knob drag so host context menu opens cleanly
  */
 class RetroSlider : public juce::Slider
@@ -29,6 +34,8 @@ public:
         if (e.mods.isPopupMenu())
             return;
 
+        // Fine drag: 250 px is JUCE's default full-sweep distance.
+        setMouseDragSensitivity(e.mods.isShiftDown() ? 2500 : 250);
         juce::Slider::mouseDown(e);
     }
 
@@ -44,6 +51,8 @@ public:
 
     void mouseUp(const juce::MouseEvent& e) override
     {
+        setMouseDragSensitivity(250);
+
         if (e.mods.isPopupMenu())
             return;
 
@@ -84,6 +93,7 @@ private:
     void updateVisualizerShape();
     void applyTheme();
     void rebuildSidebarDecorPath();
+    void rebuildMainDecorPath();
 
     SDVerbAudioProcessor& audioProcessor;
     sdverb::RetroLookAndFeel lookAndFeel;
@@ -91,20 +101,15 @@ private:
     juce::ComboBox presetBox;
     int lastPresetIdx = -1;
 
-    // v1.4.0: A/B slots and Mix lock (in the visualizer header, left of
-    // the preset selector). The slots live in the processor; the buttons
-    // only call store/recall, mirroring SD-Blast.
+    // Mix lock (in the visualizer header, left of the preset selector).
+    // The slots live in the processor; the buttons only call
+    // store/recall, mirroring SD-Blast. Fixed Light / Orange palette:
+    // there are no theme buttons any more.
     juce::TextButton abAButton { "A" };
     juce::TextButton abBButton { "B" };
     juce::TextButton mixLockButton { "MIX LOCK" };
     int lastAbSlot = 0;
     bool lastMixLock = false;
-
-    // Theme controls (in Left Sidebar)
-    juce::TextButton lightDarkButton { "LIGHT" };
-    juce::TextButton colorThemeButton { "ORG" };
-    bool isDarkTheme = false;
-    bool isCyanTheme = false;
 
     // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific row + diffusion row)
     juce::ComboBox modeBox;
@@ -163,10 +168,12 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> decaySyncAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bpmHostAttachment;
 
-    // Cached Y2K honeycomb clusters & geometric vector decor
+    // Cached decor paths (rebuilt in resized() only, never in paint()):
+    // sidebar FDN feedback loop + honeycomb cluster, and the main-area
+    // auxiliary wiring (Zone C).
     juce::Path sidebarDecorStrokePath;
     juce::Path sidebarDecorFillPath;
-    juce::Path sidebarDecorSubFillPath;
+    juce::Path mainDecorStrokePath;
 
     // Cached state for sidebar redraw optimization
     int lastGateState = -1;

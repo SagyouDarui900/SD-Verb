@@ -57,11 +57,12 @@ public:
     void resized() override
     {
         rebuildShapePath();
+        rebuildDecorPaths();
     }
 
     void paint(juce::Graphics& g) override
     {
-        const auto& pal = lookAndFeel.getCurrentPalette();
+        const auto& pal = lookAndFeel.palette();
         auto bounds = getLocalBounds().toFloat();
 
         const float guideWidth = juce::jmin(bounds.getWidth() * 0.30f, bounds.getHeight() * 0.92f);
@@ -75,6 +76,18 @@ public:
 
         paintScope(g, scopeBounds, pal);
         paintShapeGuide(g, guideBounds, pal);
+
+        // Zone C (scope/guide divider ends) + Zone D (four corners):
+        // cached 45-degree links / corner ticks (borderLine) and vias
+        // (subDecor emphasis).
+        g.setColour(pal.borderLine);
+        g.strokePath(scopeGuideDecorPath, juce::PathStrokeType(juce::jmax(0.8f, 1.0f * decorScale)));
+        g.strokePath(cornerDecorPath, juce::PathStrokeType(juce::jmax(0.8f, 1.0f * decorScale)));
+        g.setColour(pal.subDecor);
+        for (const auto& v : { dividerViaTop, dividerViaBottom })
+            g.fillEllipse(v.x - 1.8f * decorScale, v.y - 1.8f * decorScale, 3.6f * decorScale, 3.6f * decorScale);
+        for (const auto& v : cornerVias)
+            g.fillEllipse(v.x - 1.8f * decorScale, v.y - 1.8f * decorScale, 3.6f * decorScale, 3.6f * decorScale);
     }
 
 private:
@@ -97,7 +110,7 @@ private:
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
         g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(9.8f * juce::jmin(1.0f, badgeW / 120.0f)));
+        g.setFont(lookAndFeel.displayFont(9.8f * juce::jmin(1.0f, badgeW / 120.0f)));
         g.drawFittedText("ENVELOPE SCOPE", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
@@ -120,10 +133,10 @@ private:
 
         // dB scale labels on the left
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getNumericFontOptions(10.5f));
-        g.drawText("0dB",   juce::Rectangle<float>(area.getX(), y0db - 6.0f,  labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
-        g.drawText("-24dB", juce::Rectangle<float>(area.getX(), y24db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
-        g.drawText("-48dB", juce::Rectangle<float>(area.getX(), y48db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
+        g.setFont(lookAndFeel.monoFont(10.5f));
+        g.drawText("0 dB",   juce::Rectangle<float>(area.getX(), y0db - 6.0f,  labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
+        g.drawText("-24 dB", juce::Rectangle<float>(area.getX(), y24db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
+        g.drawText("-48 dB", juce::Rectangle<float>(area.getX(), y48db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
 
         auto ampToY = [&plotArea](float amp) -> float
         {
@@ -202,8 +215,8 @@ private:
         // Tiny neutral-grey caption at the top right inside the plot,
         // drawn last so it stays readable over the waveform.
         g.setColour(pal.borderLine);
-        g.setFont(lookAndFeel.getNumericFontOptions(8.5f));
-        g.drawText("(1.28s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f, plotArea.getY() + 1.0f, 42.0f, 10.0f),
+        g.setFont(lookAndFeel.monoFont(8.5f));
+        g.drawText("(1.28 s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f, plotArea.getY() + 1.0f, 42.0f, 10.0f),
                    juce::Justification::centredRight, false);
     }
 
@@ -220,33 +233,16 @@ private:
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
         g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.getHeavyFontOptions(9.8f));
+        g.setFont(lookAndFeel.displayFont(9.8f));
         g.drawFittedText("SHAPE GUIDE", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
-        // Y2K vector decor on right edge: 2 parallel 45-degree bent lines + 4 vertical dot rings
+        // Y2K vector decor on right edge: cached 45-degree bent lines
+        // (borderLine) + 4 vertical dot rings, first filled subDecor.
         {
-            const float rx = area.getRight() - 3.0f;
-            const float topY = area.getY() + 3.0f;
-            const float bendY1 = topY + 26.0f;
-            const float bendY2 = bendY1 + 12.0f;
-            const float botY = area.getBottom() - 28.0f;
+            g.setColour(pal.borderLine);
+            g.strokePath(guideDecorPath, juce::PathStrokeType(juce::jmax(1.0f, 1.2f * decorScale)));
 
-            juce::Path pLines;
-            for (int k = 0; k < 2; ++k)
-            {
-                const float off = static_cast<float>(k) * 4.0f;
-                pLines.startNewSubPath(area.getRight() - 26.0f, topY + off);
-                pLines.lineTo(rx - 12.0f - off, topY + off);
-                pLines.lineTo(rx - off, topY + 12.0f + off * 2.0f);
-                pLines.lineTo(rx - off, bendY1);
-                pLines.lineTo(rx - 7.0f - off, bendY2);
-                pLines.lineTo(rx - 7.0f - off, botY);
-            }
-            g.setColour(pal.mainAccent);
-            g.strokePath(pLines, juce::PathStrokeType(1.2f));
-
-            // 4 vertical circular dot rings (o o o o)
             const float dotCx = area.getRight() - 6.0f;
             const float dotStartY = area.getY() + 62.0f;
             const float dotDia = 5.5f;
@@ -257,9 +253,15 @@ private:
                 if (cy + dotDia < area.getBottom() - 24.0f)
                 {
                     if (i == 0)
+                    {
+                        g.setColour(pal.subDecor);
                         g.fillEllipse(dotCx - dotDia * 0.5f, cy - dotDia * 0.5f, dotDia, dotDia);
+                    }
                     else
+                    {
+                        g.setColour(pal.borderLine);
                         g.drawEllipse(dotCx - dotDia * 0.5f, cy - dotDia * 0.5f, dotDia, dotDia, 1.3f);
+                    }
                 }
             }
         }
@@ -286,9 +288,79 @@ private:
         g.fillEllipse(midX - 2.8f, midY - 2.8f, 5.6f, 5.6f);
 
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.getNumericFontOptions(11.0f));
+        g.setFont(lookAndFeel.monoFont(11.0f));
         g.drawText("L", juce::Rectangle<float>(widthBarArea.getX(), midY - 7.0f, 14.0f, 14.0f), juce::Justification::centredLeft, false);
         g.drawText("R", juce::Rectangle<float>(widthBarArea.getRight() - 14.0f, midY - 7.0f, 14.0f, 14.0f), juce::Justification::centredRight, false);
+    }
+
+    juce::Rectangle<float> guideArea() const
+    {
+        auto bounds = getLocalBounds().toFloat();
+        const float guideWidth = juce::jmin(bounds.getWidth() * 0.30f, bounds.getHeight() * 0.92f);
+        return bounds.removeFromRight(guideWidth).reduced(6.0f, 6.0f);
+    }
+
+    // Rebuilds the cached decor paths (resized() only, never paint()).
+    void rebuildDecorPaths()
+    {
+        guideDecorPath.clear();
+        scopeGuideDecorPath.clear();
+        cornerDecorPath.clear();
+
+        const auto bounds = getLocalBounds().toFloat();
+        const float W = bounds.getWidth(), H = bounds.getHeight();
+        if (W <= 4.0f || H <= 4.0f)
+            return;
+        decorScale = juce::jmin(W / 556.0f, H / 152.0f);
+        const float vs = decorScale;
+
+        // Guide right-edge 45-degree bent lines (was built fresh in
+        // paint() every frame).
+        const auto area = guideArea();
+        {
+            const float rx = area.getRight() - 3.0f;
+            const float topY = area.getY() + 3.0f;
+            const float bendY1 = topY + 26.0f;
+            const float bendY2 = bendY1 + 12.0f;
+            const float botY = area.getBottom() - 28.0f;
+            for (int k = 0; k < 2; ++k)
+            {
+                const float off = static_cast<float>(k) * 4.0f;
+                guideDecorPath.startNewSubPath(area.getRight() - 26.0f, topY + off);
+                guideDecorPath.lineTo(rx - 12.0f - off, topY + off);
+                guideDecorPath.lineTo(rx - off, topY + 12.0f + off * 2.0f);
+                guideDecorPath.lineTo(rx - off, bendY1);
+                guideDecorPath.lineTo(rx - 7.0f - off, bendY2);
+                guideDecorPath.lineTo(rx - 7.0f - off, botY);
+            }
+        }
+
+        // Zone C: 45-degree links + vias at the top/bottom ends of the
+        // scope/guide divider. The divider sits in the 14 px gap
+        // between the scope plot and the guide panel.
+        {
+            const float divX = area.getX() - 6.5f;
+            scopeGuideDecorPath.startNewSubPath(divX - 4.0f * vs, 8.0f * vs);
+            scopeGuideDecorPath.lineTo(divX + 4.0f * vs, 16.0f * vs);
+            scopeGuideDecorPath.startNewSubPath(divX + 4.0f * vs, H - 16.0f * vs);
+            scopeGuideDecorPath.lineTo(divX - 4.0f * vs, H - 8.0f * vs);
+            dividerViaTop = { divX - 4.0f * vs, 8.0f * vs };
+            dividerViaBottom = { divX - 4.0f * vs, H - 8.0f * vs };
+        }
+
+        // Zone D: 45-degree corner ticks + vias at the four corners of
+        // the visualizer, in the free margins clear of badges, labels
+        // and plots.
+        auto addCorner = [&](int i, float x1, float y1, float x2, float y2, float vx, float vy)
+        {
+            cornerDecorPath.startNewSubPath(x1, y1);
+            cornerDecorPath.lineTo(x2, y2);
+            cornerVias[static_cast<size_t>(i)] = { vx, vy };
+        };
+        addCorner(0, 2.0f * vs, 6.0f * vs, 6.0f * vs, 2.0f * vs, 2.0f * vs, 6.0f * vs);                       // top-left
+        addCorner(1, W - 6.0f * vs, 2.0f * vs, W - 2.0f * vs, 6.0f * vs, W - 2.0f * vs, 6.0f * vs);          // top-right
+        addCorner(2, 2.0f * vs, H - 6.0f * vs, 6.0f * vs, H - 2.0f * vs, 6.0f * vs, H - 2.0f * vs);          // bottom-left
+        addCorner(3, W - 6.0f * vs, H - 6.0f * vs, W - 2.0f * vs, H - 2.0f * vs, W - 6.0f * vs, H - 6.0f * vs); // bottom-right
     }
 
     void rebuildShapePath()
@@ -372,6 +444,14 @@ private:
 
     juce::Path cachedShapeStroke;
     juce::Path cachedShapeFill;
+
+    // Cached decor paths (rebuilt in resized() only, never in paint()).
+    juce::Path guideDecorPath;
+    juce::Path scopeGuideDecorPath;
+    juce::Path cornerDecorPath;
+    juce::Point<float> dividerViaTop, dividerViaBottom;
+    std::array<juce::Point<float>, 4> cornerVias {};
+    float decorScale = 1.0f;
 };
 
 } // namespace sdverb

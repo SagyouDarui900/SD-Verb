@@ -207,7 +207,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
         juce::AudioParameterFloatAttributes().withLabel("Hz")));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID("wet_mid", 1), "Wet Mid 500Hz",
+        juce::ParameterID("wet_mid", 1), "Wet Mid 500 Hz",
         juce::NormalisableRange<float>(-24.0f, 6.0f, 0.1f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel("dB")));
 
@@ -1193,7 +1193,6 @@ void SDVerbAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     if (xml != nullptr)
     {
-        xml->setAttribute("uiTheme", savedThemeIdAtomic.load(std::memory_order_relaxed));
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
         xml->setAttribute("userIrPath", userIrPath);
         copyXmlToBinary(*xml, destData);
@@ -1205,9 +1204,10 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
     {
-        const int themeId = juce::jlimit(0, 3, xmlState->getIntAttribute("uiTheme", 0));
-        savedThemeIdAtomic.store(themeId, std::memory_order_relaxed);
-
+        // Note: states saved by v1.5.0 and earlier carry a "uiTheme"
+        // attribute. It is deliberately not read any more (fixed
+        // Light / Orange palette): unknown attributes are ignored,
+        // so old sessions still load.
         const int progIdx = juce::jlimit(0, kNumFactoryPresets - 1, xmlState->getIntAttribute("currentProgram", 0));
         currentProgramAtomic.store(progIdx, std::memory_order_relaxed);
 

@@ -97,9 +97,6 @@ public:
     bool isAudioSilent() const noexcept { return audioSilentAtomic.load(std::memory_order_relaxed); }
     double getLastKnownBpm() const noexcept { return lastBpmAtomic.load(std::memory_order_relaxed); }
 
-    int getSavedThemeId() const noexcept { return savedThemeIdAtomic.load(std::memory_order_relaxed); }
-    void setSavedThemeId(int themeId) noexcept { savedThemeIdAtomic.store(themeId, std::memory_order_relaxed); }
-
     // --- v1.4.0: A/B slots and Mix lock (editor-driven, not part of the
     // saved state). Slots hold full APVTS snapshots (copyState /
     // replaceState, the same mechanism SD-Blast uses). recallAbSlot
@@ -332,7 +329,6 @@ private:
     std::atomic<float> duckGainAtomic { 1.0f };
     std::atomic<bool> audioSilentAtomic { false };
     std::atomic<double> lastBpmAtomic { 120.0 };
-    std::atomic<int> savedThemeIdAtomic { 0 };
     std::atomic<int> currentProgramAtomic { 0 };
 
     // v1.4.0 output limiter (stereo-linked, soft): ceiling -0.2 dBFS.
