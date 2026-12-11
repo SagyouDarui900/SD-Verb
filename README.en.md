@@ -150,8 +150,19 @@ All 47 parameters support DAW automation and project save.
 
 ### Installation
 
+Installer (recommended):
+
+1. Download `SD-Verb-<version>-win64-setup.exe` from the GitHub Releases page and run it. `SD-Verb.vst3` is placed in the following directory.
+   ```text
+   C:\Program Files\Common Files\VST3\SD-Audio\SD-Verb.vst3
+   ```
+   If Windows SmartScreen shows a warning, select "More info" and then "Run anyway".
+2. Start the DAW and rescan VST3 plugins.
+
+ZIP (manual placement):
+
 1. Download `SD-Verb-Windows-x64.zip` from the GitHub Releases page and extract it.
-2. Copy the `SD-Verb.vst3` folder to the following directory.
+2. Copy the `SD-Verb.vst3` folder to the following directory. Placing it in the `SD-Audio` subfolder is also supported.
    ```text
    C:\Program Files\Common Files\VST3\SD-Verb.vst3
    ```

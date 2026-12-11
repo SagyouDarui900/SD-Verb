@@ -39,14 +39,43 @@ jobs:
           Copy-Item -Path "LICENSE" -Destination "dist/LICENSE"
           Compress-Archive -Path "dist/*" -DestinationPath "SD-Verb-Windows-x64.zip" -Force
 
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $tag = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME -ne "main" -and $env:GITHUB_REF_NAME -ne "master" -and $env:GITHUB_REF_NAME -notmatch '/') {
+            $env:GITHUB_REF_NAME
+          } else {
+            "latest"
+          }
+          $ver = $tag -replace '^v', ''
+          if ($ver -eq "latest") { $ver = "0.0.0" }
+          $vst3Path = (Get-ChildItem -Path "build" -Recurse -Directory -Filter "SD-Verb.vst3" | Where-Object { $_.FullName -match 'Release\\VST3\\SD-Verb\.vst3$' } | Select-Object -First 1).FullName
+          $setupBase = "SD-Verb-${tag}-win64-setup"
+          & $iscc `
+            "/DMyAppVersion=$ver" `
+            "/DVst3SourceDir=$vst3Path" `
+            "/DOutputDirPath=$((Get-Location).Path)" `
+            "/DOutputFileBase=$setupBase" `
+            "installer/SD-Verb.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          echo "SETUP_NAME=${setupBase}.exe" >> $env:GITHUB_ENV
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SD-Verb-Windows-x64
-          path: SD-Verb-Windows-x64.zip
+          path: |
+            SD-Verb-Windows-x64.zip
+            ${{ env.SETUP_NAME }}
 
       - name: Attach to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: SD-Verb-Windows-x64.zip
+          files: |
+            SD-Verb-Windows-x64.zip
+            ${{ env.SETUP_NAME }}

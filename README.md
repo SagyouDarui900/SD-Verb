@@ -150,8 +150,19 @@
 
 ### インストール
 
+インストーラー版（推奨）:
+
+1. GitHub の Releases ページから `SD-Verb-<バージョン>-win64-setup.exe` を取得し、実行します。`SD-Verb.vst3` は次のディレクトリに配置されます。
+   ```text
+   C:\Program Files\Common Files\VST3\SD-Audio\SD-Verb.vst3
+   ```
+   Windows SmartScreen の警告が表示された場合は、「詳細情報」を選択してから「実行」を選択します。
+2. DAW を起動し、VST3 プラグインの再スキャンを実行します。
+
+ZIP 版（手動配置）:
+
 1. GitHub の Releases ページから `SD-Verb-Windows-x64.zip` を取得し、展開します。
-2. `SD-Verb.vst3` フォルダを次のディレクトリに配置します。
+2. `SD-Verb.vst3` フォルダを次のディレクトリに配置します。`SD-Audio` サブフォルダ内への配置も可能です。
    ```text
    C:\Program Files\Common Files\VST3\SD-Verb.vst3
    ```
