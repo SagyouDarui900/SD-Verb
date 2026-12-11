@@ -185,7 +185,7 @@ ctest --test-dir build -C Release --output-on-failure
 ## Directory Structure
 
 ```text
-sd-verb-vst3/
+SD-Verb/
 ├── .github/
 │   └── workflows/
 │       └── build.yml
