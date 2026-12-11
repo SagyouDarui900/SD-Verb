@@ -48,20 +48,13 @@ inline void drawChamferedRect(juce::Graphics& g, float x, float y, float w, floa
     g.fillPath(p);
 }
 
-void addHexagonToPath(juce::Path& path, float cx, float cy, float radius)
+// dB value text with negative-zero suppression: a small negative value
+// (e.g. -0.04 dB) must not render as "-0.0 dB".
+juce::String formatDbValue(double v)
 {
-    constexpr float kDeg60 = 1.0471975511965977f; // pi / 3 (flat-top hexagon)
-    for (int i = 0; i < 6; ++i)
-    {
-        const float angle = static_cast<float>(i) * kDeg60;
-        const float px = cx + radius * std::cos(angle);
-        const float py = cy + radius * std::sin(angle);
-        if (i == 0)
-            path.startNewSubPath(px, py);
-        else
-            path.lineTo(px, py);
-    }
-    path.closeSubPath();
+    if (std::abs(v) < 0.05)
+        v = 0.0;
+    return juce::String(v, 1) + " dB";
 }
 
 double parseStandardUnitValue(const juce::String& text)
@@ -274,7 +267,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         audioProcessor.getAPVTS(), "gate_sync", holdSyncButton);
 
     setupKnob(gateThreshKnob, "gate_thresh", "THRESH",
-              [](double v) { return juce::String(v, 1) + " dB"; },
+              formatDbValue,
               parseStandardUnitValue);
     setupKnob(gateHoldKnob, "gate_hold", "HOLD",
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " ms"; },
@@ -307,7 +300,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     // v1.4.0 ducking parameters (row 3 of GATE & DUCKING, three across,
     // so the text boxes are narrower than the usual 78 px)
     setupKnob(duckThreshKnob, "duck_thresh", "D-THRESH",
-              [](double v) { return juce::String(v, 1) + " dB"; },
+              formatDbValue,
               parseStandardUnitValue, 60);
     setupKnob(duckRatioKnob, "duck_ratio", "D-RATIO",
               [](double v) { return juce::String(v, 1) + " :1"; },
@@ -356,7 +349,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 
     // v1.4.0 output / ER parameters (row 3 of TONE & MIX)
     setupKnob(outGainKnob, "out_gain", "OUT GAIN",
-              [](double v) { return juce::String(v, 1) + " dB"; },
+              formatDbValue,
               parseStandardUnitValue);
     setupKnob(erBalanceKnob, "er_balance", "ER BAL",
               [](double v) { return juce::String(v, 1) + " %"; },
@@ -412,7 +405,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               },
               parseFreqUnitValue);
     setupKnob(wetMidKnob, "wet_mid", "WET 500 Hz",
-              [](double v) { return juce::String(v, 1) + " dB"; },
+              formatDbValue,
               parseStandardUnitValue);
     setupKnob(erAmountKnob, "er_amount", "EARLY",
               [](double v) { return juce::String(v, 1) + " %"; },
@@ -482,7 +475,10 @@ void SDVerbAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
                                            int textBoxWidth)
 {
     knob.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, textBoxWidth, 17);
+    // Text box height 14 (was 17): the rotary area is the slider height
+    // minus the text box, so this directly enlarges the knob. The
+    // height is rescaled in resized().
+    knob.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, textBoxWidth, 14);
     knob.slider.setComponentID(paramId);
     knob.slider.addMouseListener(this, true);
 
@@ -795,91 +791,151 @@ void SDVerbAudioProcessorEditor::timerCallback()
 
 void SDVerbAudioProcessorEditor::rebuildSidebarDecorPath()
 {
-    sidebarDecorStrokePath.clear();
-    sidebarDecorFillPath.clear();
+    decorMainFramePath.clear();
+    decorAuxFramePath.clear();
+    decorTapPath.clear();
+    decorViaFillPath.clear();
+    decorGussetPath.clear();
+    decorDarkCellFillPath.clear();
+    decorLightCellFillPath.clear();
+    decorDarkCellOutlinePath.clear();
+    decorLightCellOutlinePath.clear();
+    decorLightCellInnerPath.clear();
 
     const Layout L = computeLayout(getWidth(), getHeight());
     const float sc = L.sc;
     const float ox = L.ox, oy = L.oy;
+    namespace decor = sdverb::decor;
 
-    auto addChamferedLoop = [](juce::Path& path, float x, float y, float w, float h, float ch)
+    auto vx = [&](float x) { return ox + x * sc; };
+    auto vy = [&](float y) { return oy + y * sc; };
+    auto addVia = [&](float cx, float cy, float r)
     {
-        path.startNewSubPath(x, y);
-        path.lineTo(x + w - ch, y);
-        path.lineTo(x + w, y + ch);
-        path.lineTo(x + w, y + h - ch);
-        path.lineTo(x + w - ch, y + h);
-        path.lineTo(x + ch, y + h);
-        path.lineTo(x, y + h - ch);
-        path.lineTo(x, y + ch);
-        path.closeSubPath();
-    };
-    auto addVia = [](juce::Path& path, float cx, float cy, float r)
-    {
-        path.addEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f);
+        decorViaFillPath.addEllipse(vx(cx) - r * sc, vy(cy) - r * sc, r * 2.0f * sc, r * 2.0f * sc);
     };
 
-    // --- Zone A: small chamfered feedback loop, top-right of the sidebar.
-    // The title ("SD-Verb", ~112 px wide from x12 at 20 pt) and the
-    // subtitle end well left of x134, so the loop stays clear of the text.
+    // Double parallel chamfered frame: 2.0 px main line with a 1.0 px
+    // auxiliary line 3.5 px inside it. Frame edges are pixel-snapped
+    // (even for the 2 px line, odd for the 1 px line; the 3.5 px
+    // offset makes both snaps land exactly at scale 1).
+    auto addFramePair = [&](juce::Rectangle<float> virt, float chamfer)
     {
-        const float lx = ox + 134.0f * sc, ly = oy + 10.0f * sc;
-        const float lw = 26.0f * sc, lh = 26.0f * sc;
-        addChamferedLoop(sidebarDecorStrokePath, lx, ly, lw, lh, 6.0f * sc);
+        const float off = 3.5f * sc;
+        const juce::Rectangle<float> outer(decor::snapEven(vx(virt.getX())),
+                                           decor::snapEven(vy(virt.getY())),
+                                           decor::snapEven(vx(virt.getRight())) - decor::snapEven(vx(virt.getX())),
+                                           decor::snapEven(vy(virt.getBottom())) - decor::snapEven(vy(virt.getY())));
+        const juce::Rectangle<float> inner(decor::snapOdd(outer.getX() + off),
+                                           decor::snapOdd(outer.getY() + off),
+                                           decor::snapOdd(outer.getRight() - off) - decor::snapOdd(outer.getX() + off),
+                                           decor::snapOdd(outer.getBottom() - off) - decor::snapOdd(outer.getY() + off));
+        decor::addChamferedFrame(decorMainFramePath, outer, chamfer * sc);
+        decor::addChamferedFrame(decorAuxFramePath, inner, decor::offsetChamfer(chamfer * sc, off));
+    };
+
+    // --- Zone A: small double-frame feedback loop, top-right of the
+    // sidebar. The title ("SD-Verb", ~112 px wide from x12 at 20 pt)
+    // and the subtitle end well left of x134, so the loop stays clear
+    // of the text.
+    {
+        addFramePair({ 134.0f, 10.0f, 26.0f, 26.0f }, 6.0f);
         // Tap: short vertical drop from the loop with a terminal via.
-        const float tx = lx + lw * 0.5f;
-        sidebarDecorStrokePath.startNewSubPath(tx, ly + lh);
-        sidebarDecorStrokePath.lineTo(tx, ly + lh + 8.0f * sc);
-        addVia(sidebarDecorFillPath, tx, ly + lh + 8.0f * sc, 1.8f * sc);
+        const float tx = decor::snapOdd(vx(147.0f));
+        decorTapPath.startNewSubPath(tx, vy(36.0f));
+        decorTapPath.lineTo(tx, vy(44.0f));
+        addVia(147.0f, 44.0f, 1.8f);
     }
 
-    // --- Zone B: FDN feedback loop (chamfered rectangle, y240..544) with
-    // three 45-degree taps, enclosing the diffusion honeycomb cluster.
-    // The loop runs from the output side (bottom) back to the input side
-    // (top): output -> 45-degree fold -> return.
+    // --- Zone B: double parallel FDN feedback loop enclosing the
+    // rosette. The top edge sits at y250 (lowered 10 px from the
+    // previous y240) so the top tap via clears the GATE badge
+    // (badge bottom y224, via top y240).
+    addFramePair({ 10.0f, 250.0f, 144.0f, 294.0f }, 12.0f);
+
+    // Partial inner frame (auxiliary 1.0 px): left / top / right sides
+    // inset 14 px from the loop, ending in vias above the rosette.
     {
-        const float lx = ox + 10.0f * sc, ly = oy + 240.0f * sc;
-        const float lw = 144.0f * sc, lh = 304.0f * sc;
-        addChamferedLoop(sidebarDecorStrokePath, lx, ly, lw, lh, 10.0f * sc);
-
-        // Tap 1: top edge, 45 degrees up-left.
-        sidebarDecorStrokePath.startNewSubPath(ox + 56.0f * sc, ly);
-        sidebarDecorStrokePath.lineTo(ox + 48.0f * sc, ly - 8.0f * sc);
-        addVia(sidebarDecorFillPath, ox + 48.0f * sc, ly - 8.0f * sc, 1.8f * sc);
-        // Tap 2: right edge, 45 degrees up-left (inward).
-        sidebarDecorStrokePath.startNewSubPath(lx + lw, oy + 400.0f * sc);
-        sidebarDecorStrokePath.lineTo(lx + lw - 8.0f * sc, oy + 392.0f * sc);
-        addVia(sidebarDecorFillPath, lx + lw - 8.0f * sc, oy + 392.0f * sc, 1.8f * sc);
-        // Tap 3: bottom edge, 45 degrees up-right (inward).
-        sidebarDecorStrokePath.startNewSubPath(ox + 108.0f * sc, ly + lh);
-        sidebarDecorStrokePath.lineTo(ox + 116.0f * sc, ly + lh - 8.0f * sc);
-        addVia(sidebarDecorFillPath, ox + 116.0f * sc, ly + lh - 8.0f * sc, 1.8f * sc);
+        auto pt = [&](float x, float y)
+        {
+            return juce::Point<float>(decor::snapOdd(vx(x)), decor::snapOdd(vy(y)));
+        };
+        const auto p0 = pt(24.0f, 430.0f), p1 = pt(24.0f, 274.0f), p2 = pt(34.0f, 264.0f);
+        const auto p3 = pt(130.0f, 264.0f), p4 = pt(140.0f, 274.0f), p5 = pt(140.0f, 430.0f);
+        decorAuxFramePath.startNewSubPath(p0);
+        decorAuxFramePath.lineTo(p1);
+        decorAuxFramePath.lineTo(p2);
+        decorAuxFramePath.lineTo(p3);
+        decorAuxFramePath.lineTo(p4);
+        decorAuxFramePath.lineTo(p5);
+        addVia(24.0f, 430.0f, 1.8f);
+        addVia(140.0f, 430.0f, 1.8f);
     }
 
-    // --- Zone B honeycomb: radial cluster from the large filled hexagon
-    // at the lower left, shrinking 16 -> 12 -> 9 -> 6 px towards the
-    // upper right and moving from filled to thin outline.
-    struct HexSpec { float x; float y; float r; bool filled; };
-    const HexSpec cluster[] = {
-        {  30.0f, 516.0f, 16.0f, true  },
-        {  60.0f, 484.0f, 12.0f, true  },
-        {  88.0f, 454.0f,  9.0f, false },
-        { 114.0f, 426.0f,  6.0f, false },
-        {  62.0f, 520.0f,  9.0f, false },
-        {  94.0f, 492.0f,  6.0f, false },
-        {  32.0f, 470.0f,  9.0f, false },
-    };
-
-    for (const auto& h : cluster)
+    // Corner gussets (double triangles, inner offset 3.0 px from every
+    // edge) in the bottom-left and bottom-right pockets of the loop.
     {
-        const float cx = ox + h.x * sc;
-        const float cy = oy + h.y * sc;
-        const float r  = h.r * sc;
-        if (h.filled)
-            addHexagonToPath(sidebarDecorFillPath, cx, cy, r * 0.82f);
-        else
-            addHexagonToPath(sidebarDecorStrokePath, cx, cy, r);
+        const float leg = 20.0f * sc;
+        const float innerLeg = leg - 3.0f * sc * (2.0f + std::sqrt(2.0f));
+        // Bottom-left: right angle at (17, 527), legs right and up.
+        decor::addGusset(decorGussetPath, decor::snapOdd(vx(17.0f)), decor::snapOdd(vy(527.0f)), leg, 1.0f, -1.0f);
+        decor::addGusset(decorAuxFramePath, decor::snapOdd(vx(20.0f)), decor::snapOdd(vy(524.0f)), innerLeg, 1.0f, -1.0f);
+        // Bottom-right: right angle at (147, 527), legs left and up.
+        decor::addGusset(decorGussetPath, decor::snapOdd(vx(147.0f)), decor::snapOdd(vy(527.0f)), leg, -1.0f, -1.0f);
+        decor::addGusset(decorAuxFramePath, decor::snapOdd(vx(144.0f)), decor::snapOdd(vy(524.0f)), innerLeg, -1.0f, -1.0f);
     }
+
+    // Three 45-degree taps branching off the loop, each ending in a via.
+    {
+        auto addTap = [&](float x1, float y1, float x2, float y2)
+        {
+            decorTapPath.startNewSubPath(vx(x1), vy(y1));
+            decorTapPath.lineTo(vx(x2), vy(y2));
+            addVia(x2, y2, 1.8f);
+        };
+        addTap(56.0f, 250.0f, 48.0f, 242.0f);    // top edge, up-left
+        addTap(154.0f, 400.0f, 146.0f, 392.0f);  // right edge, inward
+        addTap(108.0f, 544.0f, 116.0f, 536.0f);  // bottom edge, inward
+    }
+
+    // --- Zone B rosette: 5 cells of one radius (R = 12 px, gap
+    // 2.2 px) in exact hex-grid adjacency, staircasing from the lower
+    // left to the upper right. The two lower-left cells are
+    // headerBandBg-filled with a textInverted outline; the three
+    // upper-right cells are textInverted-filled, double-framed in
+    // mainAccent. Cell outlines are centred 0.75 px inside R so the
+    // 1.5 px stroke's outer edge is exactly R and the 2.2 px groove
+    // between cells is preserved.
+    {
+        const float radius = 12.0f;
+        const float pitch = decor::rosettePitch(radius, 2.2f);
+        const float stepX = pitch * 0.8660254f;
+        const float stepY = -pitch * 0.5f;
+        const float fillR = (radius - 0.75f) * sc;
+        const float innerR = (radius - 4.25f) * sc;
+
+        for (int i = 0; i < 5; ++i)
+        {
+            const float cx = vx(38.0f + stepX * static_cast<float>(i));
+            const float cy = vy(498.0f + stepY * static_cast<float>(i));
+            if (i < 2)
+            {
+                decor::addHexagon(decorDarkCellFillPath, cx, cy, fillR);
+                decor::addHexagon(decorDarkCellOutlinePath, cx, cy, fillR);
+            }
+            else
+            {
+                decor::addHexagon(decorLightCellFillPath, cx, cy, fillR);
+                decor::addHexagon(decorLightCellOutlinePath, cx, cy, fillR);
+                decor::addHexagon(decorLightCellInnerPath, cx, cy, innerR);
+            }
+        }
+    }
+
+    // Stepped fade vias inside the loop's right side, clear of the
+    // rosette (right edge x130) and the bottom-right gusset (y508+).
+    decorFadeViaFirst = { vx(146.0f), vy(452.0f) };
+    decorFadeViaSpacing = 11.0f * sc;
+    decorFadeViaRadius = 3.25f * sc;
 }
 
 void SDVerbAudioProcessorEditor::rebuildMainDecorPath()
@@ -890,22 +946,31 @@ void SDVerbAudioProcessorEditor::rebuildMainDecorPath()
     const float sc = L.sc;
     const float yTop = L.bandY + L.bandH + 4.0f * sc;
     const float yBot = L.stripY - 4.0f * sc;
+    namespace decor = sdverb::decor;
 
-    // Zone C: loop-like auxiliary wiring in the left/right gutters of the
-    // main area, from below the column headers down to the "4. WET &
-    // SYNC" strip boundary. 45-degree jogs at both ends, 1.0 px stroke.
-    // Each gutter is 6 px wide (sidebar boundary .. column content),
-    // so the wires stay clear of every control, label and graph.
-    auto addGutterWire = [&](float xCentre)
+    // Zone C: loop-like auxiliary wiring in the left/right gutters of
+    // the main area, from below the column headers down to the "4. WET &
+    // SYNC" strip boundary. 45-degree jogs at both ends (dx == dy),
+    // vertical runs pixel-snapped, 1.0 px stroke. Each gutter is 6 px
+    // wide, so the wires stay clear of every control and label.
+    const float jog = 3.0f * sc;
     {
-        const float jog = 2.0f * sc;
-        mainDecorStrokePath.startNewSubPath(xCentre - jog, yTop);
-        mainDecorStrokePath.lineTo(xCentre + jog, yTop + 4.0f * sc);
-        mainDecorStrokePath.lineTo(xCentre + jog, yBot - 4.0f * sc);
-        mainDecorStrokePath.lineTo(xCentre - jog, yBot);
-    };
-    addGutterWire(L.mainX + 3.0f * sc);
-    addGutterWire(L.ox + 720.0f * sc - 3.0f * sc);
+        const float x1 = decor::snapOdd(L.mainX + 1.5f * sc);
+        const float x2 = decor::snapOdd(L.mainX + 4.5f * sc);
+        mainDecorStrokePath.startNewSubPath(x1, yTop);
+        mainDecorStrokePath.lineTo(x2, yTop + jog);
+        mainDecorStrokePath.lineTo(x2, yBot - jog);
+        mainDecorStrokePath.lineTo(x1, yBot);
+    }
+    {
+        const float right = L.ox + 720.0f * sc;
+        const float x1 = decor::snapOdd(right - 4.5f * sc);
+        const float x2 = decor::snapOdd(right - 1.5f * sc);
+        mainDecorStrokePath.startNewSubPath(x2, yTop);
+        mainDecorStrokePath.lineTo(x1, yTop + jog);
+        mainDecorStrokePath.lineTo(x1, yBot - jog);
+        mainDecorStrokePath.lineTo(x2, yBot);
+    }
 }
 
 void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
@@ -925,16 +990,35 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(pal.sidebarBg);
     g.fillRect(sidebarRect);
 
-    // Cached FDN feedback-loop + honeycomb decor (subDecor strokes and
-    // textInverted fills only; no other colours in the sidebar).
+    // Cached sidebar decor, drawn right after the background fill and
+    // before any text: double parallel FDN loop (2.0 px main /
+    // 1.0 px auxiliary), partial inner frame, corner gussets, taps,
+    // the 5-cell rosette and the stepped fade vias.
     {
         juce::Graphics::ScopedSaveState state(g);
         g.reduceClipRegion(sidebarRect.toNearestInt());
+        namespace decor = sdverb::decor;
 
-        g.setColour(pal.textInverted);
-        g.fillPath(sidebarDecorFillPath);
         g.setColour(pal.subDecor);
-        g.strokePath(sidebarDecorStrokePath, juce::PathStrokeType(juce::jmax(1.0f, 1.2f * sc)));
+        g.strokePath(decorAuxFramePath, decor::strokeType(1.0f, sc));
+        g.setColour(pal.textInverted);
+        g.strokePath(decorMainFramePath, decor::strokeType(2.0f, sc));
+        g.strokePath(decorGussetPath, decor::strokeType(1.0f, sc));
+        g.strokePath(decorTapPath, decor::strokeType(1.5f, sc));
+        g.fillPath(decorViaFillPath);
+
+        g.setColour(pal.headerBandBg);
+        g.fillPath(decorDarkCellFillPath);
+        g.setColour(pal.textInverted);
+        g.fillPath(decorLightCellFillPath);
+        g.strokePath(decorDarkCellOutlinePath, decor::strokeType(1.5f, sc));
+        g.setColour(pal.mainAccent);
+        g.strokePath(decorLightCellOutlinePath, decor::strokeType(1.5f, sc));
+        g.strokePath(decorLightCellInnerPath, decor::strokeType(1.0f, sc));
+
+        decor::drawFadeVias(g, decorFadeViaFirst.x, decorFadeViaFirst.y,
+                            decorFadeViaSpacing, decorFadeViaRadius,
+                            decor::strokeWidth(1.5f, sc), pal.textInverted);
     }
 
     // Sidebar boundary, SD-EQ style: textMain 2 px line with a
@@ -1060,7 +1144,7 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
 
     // Zone C: auxiliary loop wiring in the left/right gutters.
     g.setColour(pal.borderLine);
-    g.strokePath(mainDecorStrokePath, juce::PathStrokeType(juce::jmax(0.8f, 1.0f * sc)));
+    g.strokePath(mainDecorStrokePath, sdverb::decor::strokeType(1.0f, sc));
 
     // v1.3.0 bottom strip: divider line + "4. WET & SYNC" section header
     // band (chamfered, same style as the column headers).
@@ -1107,6 +1191,7 @@ void SDVerbAudioProcessorEditor::resized()
     const Layout L = computeLayout(getWidth(), getHeight());
     const float scaleX = L.sc;
     const float scaleY = L.sc;
+    lookAndFeel.setUiScale(L.sc);
 
     const int sidebarW = juce::roundToInt(L.sidebarW);
     const int visH     = juce::roundToInt(L.visH);
@@ -1163,17 +1248,23 @@ void SDVerbAudioProcessorEditor::resized()
 
     auto placeKnob = [this, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
     {
-        const int lblH = juce::roundToInt(13.0f * scaleY);
+        // Label 12 px (was 13) and no vertical inset: every pixel taken
+        // from the label/text box goes to the rotary area, which is
+        // what limits the knob diameter in these short cells.
+        const int lblH = juce::roundToInt(12.0f * scaleY);
         k.label.setFont(lookAndFeel.monoFont(juce::jmax(10.0f, 11.5f * scaleY)));
         k.label.setBounds(cell.removeFromTop(lblH));
-        k.slider.setBounds(cell.reduced(0, juce::roundToInt(1.0f * scaleY)));
+        k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false,
+                                 k.slider.getTextBoxWidth(),
+                                 juce::jmax(10, juce::roundToInt(14.0f * scaleY)));
+        k.slider.setBounds(cell);
     };
 
     // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific
     // row 3 + v1.5.0 Diffusion row 4). All rows share one height.
     {
         auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
-        auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
+        auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
         modeBox.setBounds(topBar.reduced(2, 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
@@ -1219,7 +1310,7 @@ void SDVerbAudioProcessorEditor::resized()
     // All rows share one height; v1.5.0 row 4 is the Tail Mode combo.
     {
         auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
-        auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
+        auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
         gateActiveButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
         holdSyncButton.setBounds(topBar.reduced(2, 0));
@@ -1251,7 +1342,7 @@ void SDVerbAudioProcessorEditor::resized()
     // All rows share one height; v1.5.0 row 4 is Band Decay, three across.
     {
         auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
-        auto topBar = col.removeFromTop(juce::roundToInt(24.0f * scaleY));
+        auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
         pdlySyncButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
         lofiButton.setBounds(topBar.reduced(2, 0));
@@ -1286,12 +1377,15 @@ void SDVerbAudioProcessorEditor::resized()
         auto strip = juce::Rectangle<int>(sidebarW, stripY, getWidth() - sidebarW, stripH)
                          .reduced(juce::roundToInt(10.0f * scaleX), 0);
         strip.removeFromTop(juce::roundToInt(18.0f * scaleY)); // header band (painted in paint())
-        auto btnRow = strip.removeFromTop(juce::roundToInt(24.0f * scaleY));
-        const int fifthW = btnRow.getWidth() / 5;
-        freezeButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
-        decaySyncButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
-        bpmHostButton.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
-        duckModeBox.setBounds(btnRow.removeFromLeft(fifthW).reduced(2, 0));
+        auto btnRow = strip.removeFromTop(juce::roundToInt(22.0f * scaleY));
+        // Unequal shares: the DUCK combo ("DUCK: 2-STAGE") and the
+        // DECAY sync button have the longest texts and ellipsized at an
+        // equal fifth each ("DUCK: SING...").
+        const int rowW = btnRow.getWidth();
+        freezeButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.17f)).reduced(2, 0));
+        decaySyncButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.23f)).reduced(2, 0));
+        bpmHostButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.16f)).reduced(2, 0));
+        duckModeBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.28f)).reduced(2, 0));
         outLimitButton.setBounds(btnRow.reduced(2, 0));
         strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
 

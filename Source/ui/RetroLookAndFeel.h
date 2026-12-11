@@ -19,6 +19,7 @@ struct ColorPalette
     juce::Colour textInverted;  // #FFFFFF
     juce::Colour headerBandBg;  // #3B2E25
     juce::Colour borderLine;    // #D6D6D6
+    juce::Colour textDisabled;  // #7A6A5E
 };
 
 inline const ColorPalette kPalette = {
@@ -29,7 +30,8 @@ inline const ColorPalette kPalette = {
     juce::Colour(0xFF3B2E25), // textMain
     juce::Colour(0xFFFFFFFF), // textInverted
     juce::Colour(0xFF3B2E25), // headerBandBg
-    juce::Colour(0xFFD6D6D6)  // borderLine
+    juce::Colour(0xFFD6D6D6), // borderLine
+    juce::Colour(0xFF7A6A5E)  // textDisabled
 };
 
 inline void drawHexagon(juce::Graphics& g, float cx, float cy, float r, bool filled, float strokeW = 1.4f,
@@ -48,6 +50,114 @@ inline void drawHexagon(juce::Graphics& g, float cx, float cy, float r, bool fil
     if (filled) g.fillPath(hex);
     else        g.strokePath(hex, juce::PathStrokeType(strokeW));
 }
+
+// Shared decoration geometry helpers (SD-Series decoration spec):
+// dense honeycomb rosettes, multi-parallel 45-degree circuit frames,
+// corner gussets and stepped fade vias. All coordinates passed in are
+// final (already scaled) device coordinates; callers build paths in
+// resized() and cache them, never in paint().
+namespace decor
+{
+
+// tan(22.5 deg) = sqrt(2) - 1. Vertex shift that keeps the perpendicular
+// distance between parallel traces exact through a 45-degree bend
+// (the 0.5 * off approximation makes diagonal spacing drift).
+inline constexpr float kTan22_5 = 0.41421356f;
+
+// Pixel snapping for axis-aligned lines: a 1 px line is centred on a
+// pixel centre (x.5), a 2 px line on a pixel boundary (integer), so
+// anti-aliasing does not spread over neighbouring pixels.
+inline float snapOdd(float v)  { return std::floor(v) + 0.5f; }
+inline float snapEven(float v) { return std::round(v); }
+
+// Stroke width for a quantized base width (1.0 / 1.5 / 2.0 px at
+// scale 1): scaled, but never thinner than 1 px.
+inline float strokeWidth(float base, float sc) { return juce::jmax(1.0f, base * sc); }
+
+inline juce::PathStrokeType strokeType(float base, float sc)
+{
+    return juce::PathStrokeType(strokeWidth(base, sc),
+                                 juce::PathStrokeType::mitered,
+                                 juce::PathStrokeType::butt);
+}
+
+// Flat-top regular hexagon (vertices at 0 deg, 60 deg, ...), appended
+// as a closed sub-path.
+inline void addHexagon(juce::Path& path, float cx, float cy, float r)
+{
+    for (int i = 0; i < 6; ++i)
+    {
+        const float a = static_cast<float>(i) * juce::MathConstants<float>::pi / 3.0f;
+        const float x = cx + std::cos(a) * r;
+        const float y = cy + std::sin(a) * r;
+        if (i == 0) path.startNewSubPath(x, y);
+        else        path.lineTo(x, y);
+    }
+    path.closeSubPath();
+}
+
+// Centre distance between neighbouring rosette cells for circumradius
+// R and edge-to-edge gap: d = sqrt(3) * R + gap. Neighbour offsets are
+// (0, +/-d) and (+/-d * 0.8660254, +/-d * 0.5).
+inline float rosettePitch(float radius, float gap)
+{
+    return std::sqrt(3.0f) * radius + gap;
+}
+
+// Chamfered rectangle (all four corners cut at 45 degrees) as a closed
+// sub-path. The rect edges are the stroke centreline; snap them with
+// snapEven/snapOdd before calling, per stroke width.
+inline void addChamferedFrame(juce::Path& path, juce::Rectangle<float> rect, float chamfer)
+{
+    const float x = rect.getX(), y = rect.getY();
+    const float r = rect.getRight(), b = rect.getBottom();
+    const float c = juce::jmin(chamfer, juce::jmin(rect.getWidth(), rect.getHeight()) * 0.5f);
+    path.startNewSubPath(x + c, y);
+    path.lineTo(r - c, y);
+    path.lineTo(r, y + c);
+    path.lineTo(r, b - c);
+    path.lineTo(r - c, b);
+    path.lineTo(x + c, b);
+    path.lineTo(x, b - c);
+    path.lineTo(x, y + c);
+    path.closeSubPath();
+}
+
+// Chamfer for a frame parallel-offset inward by `off` from a frame with
+// chamfer `chamfer`: the offset chamfer edge meets the offset top/side
+// edges kTan22_5 * off before the outer chamfer endpoints, which works
+// out to chamfer - (2 - sqrt(2)) * off.
+inline float offsetChamfer(float chamfer, float off)
+{
+    return juce::jmax(0.0f, chamfer - (2.0f - std::sqrt(2.0f)) * off);
+}
+
+// Corner gusset: right-isosceles triangle (45-degree hypotenuse) as a
+// closed sub-path. (x, y) is the right-angle corner; sx/sy give the
+// leg directions (+1 / -1); leg is the leg length.
+inline void addGusset(juce::Path& path, float x, float y, float leg, float sx, float sy)
+{
+    path.startNewSubPath(x, y);
+    path.lineTo(x + sx * leg, y);
+    path.lineTo(x, y + sy * leg);
+    path.closeSubPath();
+}
+
+// Stepped fade via array: 4 ring vias in a vertical column, alpha
+// 1.00 / 0.72 / 0.45 / 0.22 from the first centre downwards.
+inline void drawFadeVias(juce::Graphics& g, float cx, float firstCy, float spacing,
+                         float radius, float strokeW, juce::Colour colour)
+{
+    static constexpr float kAlphas[4] = { 1.00f, 0.72f, 0.45f, 0.22f };
+    for (int i = 0; i < 4; ++i)
+    {
+        const float cy = firstCy + spacing * static_cast<float>(i);
+        g.setColour(colour.withAlpha(kAlphas[i]));
+        g.drawEllipse(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f, strokeW);
+    }
+}
+
+} // namespace decor
 
 /**
  * Y2K high-contrast opaque vector LookAndFeel, same drawing rules as
@@ -88,6 +198,12 @@ public:
     // Kept for the existing call sites in the editor / visualizer.
     const ColorPalette& getCurrentPalette() const noexcept { return kPalette; }
 
+    // Uniform editor scale (720x560 canvas = 1.0), set from resized().
+    // Component heights alone cannot tell the base size from the scale,
+    // and the text-size / corner-radius caps below are defined at
+    // scale 1.
+    void setUiScale(float sc) noexcept { uiScale = juce::jmax(0.1f, sc); }
+
     juce::Font displayFont(float height) const
     {
         return juce::Font(juce::FontOptions(displayTypeface).withHeight(height));
@@ -110,7 +226,10 @@ public:
 
     juce::Font getComboBoxFont(juce::ComboBox& cb) override
     {
-        return monoFont(std::max(10.0f, cb.getHeight() * 0.68f));
+        // Capped like button text: at height 24 the uncapped 0.68 factor
+        // gave 16.3 pt, which ellipsized "DUCK: SINGLE" in the bottom
+        // strip combo.
+        return monoFont(juce::jlimit(10.0f, 14.0f * uiScale, cb.getHeight() * 0.68f));
     }
 
     juce::Font getPopupMenuFont() override
@@ -127,9 +246,13 @@ public:
         const float cy = y + h * 0.5f;
         const float r = std::min(w, h) * 0.36f;
         const float ang = startAngle + sliderPos * (endAngle - startAngle);
-        // All small dimensions scale with the knob width so the dots and arcs
-        // keep their proportions at any editor size.
-        const float unit = w / 44.0f;
+        // All small dimensions scale with the knob size so the dots and
+        // arcs keep their proportions at any editor size. The reference
+        // knob is a 44 px square (unit = w / 44 there); SD-Verb knob
+        // cells are wider than they are tall, so the limiting dimension
+        // sets the unit -- using w alone inflated the dot ring and arc
+        // width until the dots fell inside the arc.
+        const float unit = std::min(w, h) / 44.0f;
         // Dot ring radius: keep the dots inside the knob bounds.
         const float dotR = std::min(r + 4.8f * unit, std::min(w, h) * 0.5f - 2.5f * unit);
         const float dotRad = 1.5f * unit;
@@ -171,7 +294,10 @@ public:
     {
         const auto& p = palette();
         auto bounds = b.getLocalBounds().toFloat().reduced(0.8f);
-        const float rad = bounds.getHeight() * 0.25f;
+        // Cap the corner radius by width as well as height so tall,
+        // narrow buttons keep a rounded-rectangle shape instead of
+        // collapsing into an ellipse.
+        const float rad = juce::jmin(5.0f * uiScale, bounds.getWidth() * 0.25f, bounds.getHeight() * 0.45f);
         const bool on = b.getToggleState();
         const bool isDark = b.getProperties().getWithDefault("darkStyle", false);
         const juce::Colour accent = isDark ? p.textMain : p.mainAccent;
@@ -182,7 +308,7 @@ public:
         if (!on)
         {
             g.setColour(border);
-            g.drawRoundedRectangle(bounds, rad, bounds.getHeight() * 0.07f);
+            g.drawRoundedRectangle(bounds, rad, 1.4f * uiScale);
         }
     }
 
@@ -191,20 +317,24 @@ public:
         const auto& p = palette();
         const bool on = b.getToggleState();
         g.setColour(!b.isEnabled() ? p.borderLine : on ? p.textInverted : p.textMain);
-        const float fs = std::max(10.0f, b.getHeight() * 0.58f);
+        // Cap the font size: height-proportional sizing made tall
+        // buttons' text huge and ellipsized narrow ones.
+        const float fs = juce::jlimit(10.0f, 14.0f * uiScale, static_cast<float>(b.getHeight()) * 0.52f);
         g.setFont(monoFont(fs));
-        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3, 1), juce::Justification::centred, 1);
+        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3, 1), juce::Justification::centred, 1, 0.65f);
     }
 
     void drawComboBox(juce::Graphics& g, int w, int h, bool, int, int, int, int, juce::ComboBox&) override
     {
         const auto& p = palette();
         auto bounds = juce::Rectangle<float>(0.8f, 0.8f, w - 1.6f, h - 1.6f);
-        const float rad = h * 0.28f;
+        const float rad = std::min(5.0f * uiScale, h * 0.28f);
         g.setColour(p.baseBg);
         g.fillRoundedRectangle(bounds, rad);
         g.setColour(p.textMain);
-        g.drawRoundedRectangle(bounds, rad, h * 0.08f);
+        // Same 1.4 px outline as buttons (h * 0.08f gave 2.0 px at
+        // height 25 and read heavier than the buttons next to it).
+        g.drawRoundedRectangle(bounds, rad, 1.4f * uiScale);
 
         juce::Path arrow;
         const float ax = w - h * 0.625f, ay = h * 0.5f;
@@ -215,6 +345,7 @@ public:
 
 private:
     juce::Typeface::Ptr displayTypeface, monoTypeface;
+    float uiScale = 1.0f;
 };
 
 } // namespace sdverb

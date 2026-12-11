@@ -168,12 +168,32 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> decaySyncAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bpmHostAttachment;
 
-    // Cached decor paths (rebuilt in resized() only, never in paint()):
-    // sidebar FDN feedback loop + honeycomb cluster, and the main-area
-    // auxiliary wiring (Zone C).
-    juce::Path sidebarDecorStrokePath;
-    juce::Path sidebarDecorFillPath;
+    // Cached decor paths (rebuilt in resized() only, never in paint()),
+    // grouped by stroke width / colour layer:
+    //  - main frame: 2.0 px textInverted (Zone A/B outer FDN loop)
+    //  - aux frame: 1.0 px subDecor (parallel inner frames, gusset
+    //    inner triangles, partial inner frame)
+    //  - taps: 1.5 px textInverted branch lines, vias filled
+    //  - gussets: 1.0 px textInverted outer triangles
+    //  - rosette cells: headerBandBg / textInverted fills with
+    //    textInverted / mainAccent outlines (light cells double-framed)
+    //  - main area Zone C gutter wiring: 1.0 px borderLine
+    juce::Path decorMainFramePath;
+    juce::Path decorAuxFramePath;
+    juce::Path decorTapPath;
+    juce::Path decorViaFillPath;
+    juce::Path decorGussetPath;
+    juce::Path decorDarkCellFillPath;
+    juce::Path decorLightCellFillPath;
+    juce::Path decorDarkCellOutlinePath;
+    juce::Path decorLightCellOutlinePath;
+    juce::Path decorLightCellInnerPath;
     juce::Path mainDecorStrokePath;
+    // Stepped fade vias in the sidebar loop (centres cached here,
+    // alpha steps applied in paint()).
+    juce::Point<float> decorFadeViaFirst;
+    float decorFadeViaSpacing = 11.0f;
+    float decorFadeViaRadius = 3.25f;
 
     // Cached state for sidebar redraw optimization
     int lastGateState = -1;
