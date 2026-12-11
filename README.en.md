@@ -1,0 +1,216 @@
+# SD-Verb
+
+[日本語](README.md) | [English](README.en.md)
+
+SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced gate, and a 2-stage ducker.
+
+- **Format**: VST3 (64-bit)
+- **Supported OS**: Windows 10 / Windows 11 (x64)
+- **Framework**: JUCE 8 (C++20)
+- **Version**: 1.5.1
+- **License**: MIT License (plugin source code)
+
+## Features
+
+- **9 reverb algorithms**
+  - `DENSE`: 8-channel FDN reverb using the Fast Walsh-Hadamard Transform (FWHT).
+  - `METAL`: Schroeder-type reverb with 4 parallel comb filters and 2 series allpass filters per channel (a +23 sample offset on the right channel at a 44.1 kHz base rate).
+  - `PLATE`: 8-channel FDN with shorter, more closely spaced delay lengths than `DENSE`.
+  - `MOD`: `DENSE` FDN with an LFO modulating the delay lengths (`Mod Depth`, `Mod Rate: 0.05-10.0 Hz`).
+  - `SHIMMER`: 8-channel FDN with a pitch shifter in the feedback path (`+12` / `+7` / `+19` semitones).
+  - `SPRING`: Spring-style reverb with 4 parallel comb filters and 4 series dispersive allpass filters, with modulation.
+  - `CONV`: Zero-latency partitioned convolution (3 built-in IRs: `Room 0.8 s`, `Plate 1.2 s`, `Hall 2.0 s`, or a user-loaded WAV / AIFF / FLAC file up to `2.0 s`, with reverse support).
+  - `CHAMBER`: 8-channel FDN with a dense build-up and a shorter tail.
+  - `ROOM`: 8-channel FDN with short delay lengths for small spaces.
+- **Band Decay, Diffusion, Tail Mode, Early Reflections**
+  - In the FDN algorithms (`DENSE`, `PLATE`, `MOD`, `SHIMMER`, `CHAMBER`, `ROOM`), the Decay multiplier for each band (low: `200 Hz` and below, mid, high: `2 kHz` and above) can be set to `0.25-4.0x`, and the matrix diffusion (`Diffusion: 0-100 %`) can be set.
+  - Tail Mode (`NORMAL`, `REVERSE`, `NONLIN`) shapes the envelope with no lookahead and 0 samples of latency.
+  - `Early Reflections` (4 taps `5 / 11 / 19 / 29 ms`, with `ER Balance` and `ER Size` adjustment) and `L/R Delay` (delays only the right Wet channel by `0-40 ms`) are included.
+- **Input / Wet EQ and tempo sync**
+  - 2nd-order Butterworth HPF / LPF on the input, and HPF / LPF plus a `500 Hz` peaking EQ (`-24 to +6 dB`) on the Wet path.
+  - `Pre-Delay` (sync up to `2000 ms`), `Gate Hold`, and `Decay` (`60 / BPM x 10 s`, capped at `10.0 s`) can sync to the DAW tempo or `Manual BPM` (`20-300 BPM`).
+- **Shared sidechain gate, ducking, Freeze**
+  - Gate (`-3.0 dB` hysteresis, 3 states `OPEN / HOLD / SHUT`) and ducker (`Threshold`, `Ratio`, `Release`, `Single / 2-Stage` mode).
+  - `Freeze` stops new input to the core and holds the reverb already in the core at a `Decay` of 30 s (not applied to `CONV`).
+- **Real-time processing and output protection**
+  - Zero latency (0 samples PDC), no dynamic memory allocation on the audio thread, `5.0 ms` parameter smoothing, and an output limiter (ceiling `-0.2 dBFS`).
+  - Fixed-aspect-ratio resize (base `720 x 560 px`, minimum `540 x 420 px`, maximum `1440 x 1120 px`) and a 160-point (`1.28 s`) envelope scope.
+- **Display and fonts**
+  - The color scheme is a fixed Light / Orange palette with no theme switching.
+  - The embedded fonts are Audiowide (display) and Share Tech Mono (numeric).
+- **A/B comparison slots and Mix Lock**
+  - Two A/B slots store the full current parameter state and switch between them for comparison. A/B switching does not send automation notifications to the host.
+  - Mix Lock keeps only the Mix value when switching presets.
+
+## Glossary
+
+- **FDN (Feedback Delay Network)**: A reverb method that mixes the outputs of multiple delay lines through a matrix and feeds them back to the inputs to generate reverberation.
+- **Schroeder Reverb**: A reverb method that combines parallel comb filters and series allpass filters to generate reverberation.
+- **Convolution Reverb**: A reverb method that reproduces the reverberation of a space by convolving the input signal with a recorded or generated impulse response (IR).
+- **Reverb Ducking**: A process that lowers the gain of the wet reverb signal while the dry signal is present, so the dry signal stays clear when it repeats.
+- **Gated Reverb**: A reverb configuration that holds the wet tail for a set hold time after the input falls below a threshold, then cuts it off over a set release time.
+- **Diffusion**: The amount of mixing between delay lines in the FDN feedback matrix. A larger value gives a denser reverb.
+
+## Usage
+
+1. Select a reverb method from the 9 modes in the algorithm menu at the top of the left column. Mode-specific parameters (`MOD`, `SHIMMER`, `CONV`) are shown only when their mode is selected.
+2. Adjust the basic space characteristics with `Size`, `Decay`, `Damping`, and `Pre-Delay`.
+3. If needed, set the Wet EQ, early reflections, L/R Delay, or tempo sync in the `WET & SYNC` section at the bottom.
+
+### Screen operations
+
+| Operation | Action |
+| :--- | :--- |
+| Drag / mouse wheel | Change the parameter value |
+| `Shift` + drag | Fine adjustment (10x the drag distance is needed for a full sweep) |
+| Double-click | Reset the knob to its default value |
+| `Alt` + click / `Shift` + double-click / click the value field | Direct numeric input from the keyboard (accepts notations such as `12k` and `1/16T`) |
+| Right-click (knob) | Show the DAW host parameter menu |
+| `A` / `B` buttons | Switch A/B slots. Stores and recalls the state, and does not send automation notifications to the host when switching |
+| `MIX LOCK` button | Keep the Mix value fixed when switching presets |
+| Drag the bottom-right corner of the window | Resize while keeping the aspect ratio (`720:560`) |
+
+## Parameters
+
+All 47 parameters support DAW automation and project save.
+
+| Parameter ID | Name | Range / Options | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection (flushes internal buffers on switch) |
+| `size` | Size | `10.0 - 100.0 %` | `35.0 %` | Room size scaling (in `CONV`, the IR length used, `10-100%`) |
+| `decay` | Decay | `0.05 - 10.00 s` | `0.80 s` | Reverb decay time (RT60) |
+| `pdly_sync` | Pre-Delay Sync | `OFF` / `ON` | `OFF` | Switch pre-delay between milliseconds and tempo sync |
+| `predelay` | Pre-Delay | `0.0 - 100.0 ms` | `10.0 ms` | Pre-delay time when sync is off |
+| `pdly_rate` | Pre-Delay Rate | `1/64` - `1/4D` | `1/32` | Note value for pre-delay when sync is on (capped at `2000 ms`) |
+| `damping` | Damping | `0.0 - 100.0 %` | `40.0 %` | High-frequency damping in the feedback loop |
+| `in_hpf` | Low Cut | `20 - 1000 Hz` | `120 Hz` | Input 2nd-order Butterworth HPF |
+| `in_lpf` | High Cut | `1000 - 20000 Hz` | `12000 Hz` | Input 2nd-order Butterworth LPF |
+| `gate_enabled` | Gate Active | `OFF` / `ON` | `OFF` | Enable the gate |
+| `gate_thresh` | Gate Thresh | `-60.0 - 0.0 dB` | `-24.0 dB` | Threshold at which the gate opens |
+| `gate_sync` | Hold Sync | `OFF` / `ON` | `OFF` | Switch gate hold time between milliseconds and tempo sync |
+| `gate_hold` | Hold Time | `0.0 - 500.0 ms` | `80.0 ms` | Gate hold time when sync is off |
+| `gate_rate` | Hold Rate | `1/32` - `1/8D` | `1/16` | Note value for gate hold when sync is on |
+| `gate_rel` | Gate Rel | `5.0 - 300.0 ms` | `30.0 ms` | Time for the gate to close |
+| `duck_amount` | Ducking | `0.0 - 100.0 %` | `0.0 %` | Wet attenuation while dry input is present |
+| `lofi_enabled` | Lo-Fi Feedback | `OFF` / `ON` | `OFF` | Sample-rate reduction and bit quantization in the feedback loop |
+| `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal |
+| `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/wet mix ratio |
+| `mod_depth` | Mod Depth | `0.0 - 100.0 %` | `0.0 %` | Modulation depth, `MOD` mode only |
+| `shim_amount` | Shimmer Amount | `0.0 - 100.0 %` | `0.0 %` | Pitch-shifted feedback amount, `SHIMMER` mode only |
+| `shim_interval` | Shimmer Interval | `+12` / `+7` / `+19` | `+12` | Pitch shift interval in semitones, `SHIMMER` mode only |
+| `ir_select` | Impulse Response | `Room`, `Plate`, `Hall`, `User File` | `Hall` | IR selection, `CONV` mode only |
+| `ir_reverse` | IR Reverse | `OFF` / `ON` | `OFF` | IR reverse, `CONV` mode only |
+| `bpm_manual` | Manual BPM | `20.0 - 300.0 BPM` | `120.0 BPM` | Tempo used when set manually or when the host BPM is unavailable |
+| `bpm_host` | Use Host BPM | `OFF` / `ON` | `ON` | Enable use of the DAW host BPM |
+| `decay_sync` | Decay Sync | `OFF` / `ON` | `OFF` | Decay tempo sync (`60 / BPM x 10 s`, capped at `10.0 s`) |
+| `wet_hpf` | Wet Low Cut | `20 - 1000 Hz` | `20 Hz` | Wet-only high-pass filter |
+| `wet_lpf` | Wet High Cut | `1000 - 20000 Hz` | `20000 Hz` | Wet-only low-pass filter |
+| `wet_mid` | Wet Mid 500Hz | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only 500 Hz peaking EQ |
+| `er_amount` | Early Refl | `0.0 - 100.0 %` | `0.0 %` | Early reflections (4 taps) mix amount |
+| `freeze` | Freeze | `OFF` / `ON` | `OFF` | Hold the reverb tail in the core (not `CONV`) |
+| `duck_mode` | Duck Mode | `Single` / `2-Stage` | `Single` | Ducking stage selection |
+| `lr_delay` | L/R Delay | `0.0 - 40.0 ms` | `0.0 ms` | Right-channel Wet signal delay time |
+| `duck_thresh` | Duck Thresh | `-60.0 - 0.0 dB` | `-36.0 dB` | Ducker threshold |
+| `duck_ratio` | Duck Ratio | `1.0 - 10.0` | `1.0` | Ducker ratio |
+| `duck_release` | Duck Release | `10.0 - 500.0 ms` | `80.0 ms` | Ducker release time |
+| `out_gain` | Out Gain | `-24.0 - +12.0 dB` | `0.0 dB` | Output gain after Mix |
+| `out_limit` | Out Limiter | `OFF` / `ON` | `ON` | Soft limiter with a `-0.2 dBFS` ceiling |
+| `er_balance` | ER Balance | `0.0 - 100.0 %` | `50.0 %` | Early / Late balance |
+| `er_size` | ER Size | `0.5 - 2.0` | `1.0` | Early reflection tap delay multiplier |
+| `decay_low` | Low Decay | `0.25 - 4.0` | `1.0` | Low-band (`200 Hz` and below) Decay multiplier (FDN only) |
+| `decay_mid` | Mid Decay | `0.25 - 4.0` | `1.0` | Mid-band Decay multiplier (FDN only) |
+| `decay_high` | High Decay | `0.25 - 4.0` | `1.0` | High-band (`2 kHz` and above) Decay multiplier (FDN only) |
+| `mod_rate` | Mod Rate | `0.05 - 10.0 Hz` | `0.3 Hz` | LFO rate, `MOD` mode only |
+| `diffusion` | Diffusion | `0.0 - 100.0 %` | `100.0 %` | FDN matrix diffusion (FDN only) |
+| `tail_mode` | Tail Mode | `NORMAL`, `REVERSE`, `NONLIN` | `NORMAL` | Wet tail envelope shaping mode |
+
+## Factory Presets
+
+| # | Preset Name | Mode | Description |
+| :---: | :--- | :--- | :--- |
+| 0 | `Default (Init)` | `DENSE` | Initial state (`Decay 0.80 s`, `Mix 30%`) |
+| 1 | `Main Lead - Tight Ducking` | `DENSE` | Main melody setting with `Ducking 55%` and `Low Cut 220 Hz` |
+| 2 | `Main Lead - 1/16 Gate` | `DENSE` | 16th-note synced gate setting for rhythmic parts |
+| 3 | `Harmony / Backing - Wide` | `DENSE` | Harmony setting with `Width 165%` and a `300 Hz-8.5 kHz` band limit |
+| 4 | `Vocal - Short Room + Duck` | `DENSE` | Vocal setting with `Pre-Delay 20 ms` and `Ducking 45%` |
+| 5 | `Drum Snare - Gated Metal` | `METAL` | Gated reverb setting with `Hold 120 ms` / `Release 35 ms` |
+| 6 | `Drum Kit - Tight Room` | `DENSE` | Short space setting with `Size 22%` and `Decay 0.38 s` |
+| 7 | `SE / Synth Hit - Metallic Tail` | `METAL` | Metallic reverb setting with `Size 78%` and `Decay 2.40 s` |
+| 8 | `Main Lead - 1/16 Sync Pre-Delay` | `DENSE` | 16th-note synced pre-delay with `Ducking 40%` |
+| 9 | `SE / Retro - Lo-Fi Metal` | `METAL` | `Lo-Fi Feedback` with a `1/16T` synced gate |
+| 10 | `Vocal - Bright Plate` | `PLATE` | Plate reverb setting with `Pre-Delay 15 ms` and `Ducking 30%` |
+| 11 | `Pad - Modulated Hall` | `MOD` | Hall setting with `Mod Depth 60%` and `Decay 2.80 s` |
+| 12 | `Pad - Shimmer +12` | `SHIMMER` | `+12 st` shimmer (`70%`) with `Decay 2.20 s` |
+| 13 | `SE / Retro - Spring` | `SPRING` | Spring reverb setting with `Lo-Fi Feedback` |
+| 14 | `Hall - Convolution` | `CONV` | Built-in Hall IR (`2.0 s`) with `Pre-Delay 15 ms` |
+| 15 | `Vocal - BPM Sync + Wet EQ` | `DENSE` | 140 BPM synced Decay, Wet 500 Hz `-6 dB`, early reflections `25%`, 2-stage ducking |
+| 16 | `Pad - Wide Early Tail` | `DENSE` | Early reflections `40%` with `L/R Delay 20 ms` |
+
+## Installation and Build
+
+### Installation
+
+1. Download `SD-Verb-Windows-x64.zip` from the GitHub Releases page and extract it.
+2. Copy the `SD-Verb.vst3` folder to the following directory.
+   ```text
+   C:\Program Files\Common Files\VST3\SD-Verb.vst3
+   ```
+3. Start the DAW and rescan VST3 plugins.
+
+### Build (Windows x64)
+
+Requirements: Windows 10 / 11 (x64), CMake 3.22 or later, Visual Studio 2022 (Desktop development with C++ workload)
+
+```powershell
+# 1. Place JUCE 8 at the repository root (if not present)
+git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
+
+# 2. Configure with CMake
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+# 3. Build Release
+cmake --build build --config Release -- /nr:false /m:1
+```
+
+The build output is `build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3`.
+
+### Tests
+
+```powershell
+ctest --test-dir build -C Release --output-on-failure
+```
+
+- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`
+
+## Directory Structure
+
+```text
+sd-verb-vst3/
+├── .github/
+│   └── workflows/
+│       └── build.yml
+├── CMakeLists.txt
+├── LICENSE
+├── README.md
+├── README.en.md
+├── Resources/
+│   └── Fonts/               # Audiowide, Share Tech Mono (SIL OFL 1.1)
+├── Source/
+│   ├── PluginEditor.*       # GUI editor
+│   ├── PluginProcessor.*    # Audio processor, APVTS
+│   ├── dsp/
+│   │   ├── FactoryPresets.h
+│   │   ├── FdnReverb.h
+│   │   ├── GateDucker.h
+│   │   └── RateTables.h
+│   └── ui/
+│       ├── RetroLookAndFeel.h
+│       └── VerbVisualizer.h
+└── Tests/                   # Unit and integration tests
+```
+
+## License
+
+- **Plugin source code**: [MIT License](LICENSE)
+- **Embedded fonts** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
+- **JUCE 8**: See the [JUCE license terms](https://juce.com/juce-8-licence/)
