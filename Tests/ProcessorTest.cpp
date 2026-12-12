@@ -1325,6 +1325,31 @@ void testV140AbMixLock()
     SDVerbAudioProcessor proc;
     proc.prepareToPlay(kSampleRate, 512);
 
+    // First click on a never-stored slot: recalling B before either
+    // slot was stored must switch to B (seeding it with the current
+    // state), not stay on A. The editor flow is storeAbSlot(0) then
+    // recallAbSlot(1); the old early return in recallAbSlot left
+    // abActiveSlot at 0 and the editor timer forced the button
+    // display back to A.
+    CHECK(!proc.hasAbSlot(0) && !proc.hasAbSlot(1));
+    CHECK(proc.getAbActiveSlot() == 0);
+    setParam(proc, "mix", 42.0f);
+    proc.storeAbSlot(0);
+    proc.recallAbSlot(1);
+    CHECK(proc.getAbActiveSlot() == 1);
+    CHECK(proc.hasAbSlot(1));
+    checkNear(getPlain(proc, "mix"), 42.0f, 0.02f, "A/B first B click keeps current state");
+    // Symmetric: recalling a never-stored A from a fresh processor
+    {
+        SDVerbAudioProcessor fresh;
+        fresh.prepareToPlay(kSampleRate, 512);
+        fresh.storeAbSlot(1);
+        fresh.recallAbSlot(0);
+        CHECK(fresh.getAbActiveSlot() == 0);
+        CHECK(fresh.hasAbSlot(0));
+        fresh.releaseResources();
+    }
+
     setParam(proc, "mix", 30.0f);
     setParam(proc, "size", 50.0f);
     proc.storeAbSlot(0);

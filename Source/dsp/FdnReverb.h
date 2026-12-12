@@ -103,6 +103,40 @@ private:
 };
 
 /**
+ * 1st-order allpass section for the band-Decay crossover split.
+ * With ap = process(x), the pair low = 0.5 * (x + ap) /
+ * high = 0.5 * (x - ap) is a 1st-order low-pass / high-pass pair
+ * whose outputs sum to x exactly (no phase rotation at unity), so
+ * enabling Band Decay at unity multipliers is transparent. The
+ * coefficient is the bilinear-transform allpass coefficient with
+ * frequency pre-warping: a = (tan(pi*fc/sr) - 1) / (tan(pi*fc/sr) + 1),
+ * giving H(z) = (a + z^-1) / (1 + a*z^-1) with -90 degrees of phase
+ * at fc.
+ */
+struct OnePoleAllpass
+{
+    void reset() noexcept { state = 0.0f; }
+
+    void setCutoff(double sampleRate, float cutoffHz) noexcept
+    {
+        const double clampedFreq = std::clamp(static_cast<double>(cutoffHz), 10.0, sampleRate * 0.49);
+        const double t = std::tan(3.14159265358979323846 * clampedFreq / sampleRate);
+        coeff = static_cast<float>((t - 1.0) / (t + 1.0));
+    }
+
+    SDVERB_FORCE_INLINE float process(float x) noexcept
+    {
+        const float y = coeff * x + state;
+        state = x - coeff * y;
+        return y;
+    }
+
+private:
+    float coeff = 0.0f;
+    float state = 0.0f;
+};
+
+/**
  * Simple 1-pole IIR low-pass damping filter.
  */
 struct OnePoleLPF
@@ -573,8 +607,28 @@ public:
 
     // v1.5.0 band Decay: crossover frequencies for the per-line band
     // split in the FDN feedback loop. Low is <= 200 Hz, high is
-    // >= 2 kHz, mid is the residual (input - low - high), so the three
-    // bands sum to the input exactly.
+    // >= 2 kHz, mid is between them.
+    //
+    // The split is two cascaded 1st-order allpass sections
+    // (subtractive crossover): with apLow / apHigh the allpass
+    // outputs, low = 0.5 * (x + apLow), rest = 0.5 * (x - apLow),
+    // mid = 0.5 * (rest + apHigh), high = 0.5 * (rest - apHigh).
+    // low + mid + high = x exactly at every frequency, so at unity
+    // multipliers the split is transparent (no phase rotation; a
+    // Linkwitz-Riley cascade was measured to change the tail energy
+    // several-fold at unity through its allpass phase lag in the
+    // feedback loop, which would make merely enabling Band Decay
+    // audible). The previous parallel Butterworth split with
+    // mid = x - low - high also summed to x, but |mid| reached 1.23
+    // near the crossovers, so a boosted mid band was emphasised
+    // beyond its set gain (weighted-sum peak 5.06 for gains
+    // 0.25/4/0.25, measured) and the opposite combination notched
+    // to 0.05. The allpass split's weighted sum never exceeds the
+    // largest band gain (peak 3.66 for the same gains) and its
+    // deepest notch is 0.29. The trade-off is the gentler
+    // 6 dB/oct slope: band separation is softer than the old
+    // 12 dB/oct pair. At the defaults (all multipliers 1.0) the
+    // band path is skipped entirely either way.
     static constexpr float kBandLowCutoffHz = 200.0f;
     static constexpr float kBandHighCutoffHz = 2000.0f;
     // v1.5.0 band Decay: the per-band feedback gain is clamped so the
@@ -666,13 +720,14 @@ public:
         lastSpringSizeFactor = -1.0f;
         lastSpringDecaySec = -1.0f;
 
-        // v1.5.0 band Decay: per-line crossover filters. Coefficients
-        // depend only on the sample rate (fixed 200 Hz / 2 kHz), so
-        // they are set once here, never on the audio thread.
+        // v1.5.0 band Decay: per-line allpass crossover sections
+        // (see kBandLowCutoffHz). Coefficients depend only on the
+        // sample rate (fixed 200 Hz / 2 kHz), so they are set once
+        // here, never on the audio thread.
         for (int i = 0; i < 8; ++i)
         {
-            bandLp[static_cast<size_t>(i)].setLowPass(sampleRate, kBandLowCutoffHz);
-            bandHp[static_cast<size_t>(i)].setHighPass(sampleRate, kBandHighCutoffHz);
+            bandApLow[static_cast<size_t>(i)].setCutoff(sampleRate, kBandLowCutoffHz);
+            bandApHigh[static_cast<size_t>(i)].setCutoff(sampleRate, kBandHighCutoffHz);
         }
         lastBandLowMult = 1.0f;
         lastBandMidMult = 1.0f;
@@ -737,8 +792,8 @@ public:
         // v1.5.0 band Decay state
         for (int i = 0; i < 8; ++i)
         {
-            bandLp[static_cast<size_t>(i)].reset();
-            bandHp[static_cast<size_t>(i)].reset();
+            bandApLow[static_cast<size_t>(i)].reset();
+            bandApHigh[static_cast<size_t>(i)].reset();
         }
         lastBandLowMult = 1.0f;
         lastBandMidMult = 1.0f;
@@ -777,8 +832,8 @@ public:
     {
         for (auto& d : fdnDelays) d.reset();
         for (auto& f : fdnDamp) f.reset();
-        for (auto& f : bandLp) f.reset();
-        for (auto& f : bandHp) f.reset();
+        for (auto& f : bandApLow) f.reset();
+        for (auto& f : bandApHigh) f.reset();
         shimDelayL.reset();
         shimDelayR.reset();
         shimFbL = 0.0f;
@@ -1081,8 +1136,8 @@ private:
             {
                 for (int i = 0; i < 8; ++i)
                 {
-                    bandLp[static_cast<size_t>(i)].reset();
-                    bandHp[static_cast<size_t>(i)].reset();
+                    bandApLow[static_cast<size_t>(i)].reset();
+                    bandApHigh[static_cast<size_t>(i)].reset();
                 }
             }
             bandActive = wantBandActive;
@@ -1187,10 +1242,16 @@ private:
         {
             for (int i = 0; i < 8; ++i)
             {
+                // Cascaded 1st-order allpass split (see
+                // kBandLowCutoffHz): low + mid + high = x exactly,
+                // and the weighted sum has no crossover overshoot.
                 const float x = dOut[static_cast<size_t>(i)];
-                const float low = bandLp[static_cast<size_t>(i)].process(x);
-                const float high = bandHp[static_cast<size_t>(i)].process(x);
-                const float mid = x - low - high;
+                const float apLow = bandApLow[static_cast<size_t>(i)].process(x);
+                const float low = 0.5f * (x + apLow);
+                const float rest = 0.5f * (x - apLow);
+                const float apHigh = bandApHigh[static_cast<size_t>(i)].process(rest);
+                const float mid = 0.5f * (rest + apHigh);
+                const float high = 0.5f * (rest - apHigh);
                 dOutBand[static_cast<size_t>(i)] = cachedBandSLow[static_cast<size_t>(i)] * low
                                                   + cachedBandSMid[static_cast<size_t>(i)] * mid
                                                   + cachedBandSHigh[static_cast<size_t>(i)] * high;
@@ -1212,13 +1273,26 @@ private:
             // pushed). Short decays make most lines fall below the
             // threshold, which is the channel reduction for short decays.
             // The v1.3.1 fingerprint test bounds the audible difference.
+            // With Band Decay active the effective loop gain of the
+            // strongest band is g * max(band ratios), not g alone:
+            // judging by g only dropped the whole feedback term at
+            // short base decays (g ~ 0.0004 at 0.05 s on the longest
+            // DENSE line) even when a 4x band multiplier raised that
+            // band's effective gain to ~0.14, silently disabling the
+            // boost. The cached ratios are stale while the band path
+            // is off, hence the bandActive gate.
             // v1.5.0 Diffusion: the mixed feedback is blended with the
             // line's own (band-weighted) output. At 100% this is the
             // old term exactly; at 0% each line feeds back only itself.
             float fbMix = invSqrt8 * hFb[static_cast<size_t>(i)];
             if (safeDiffusion < 0.999f)
                 fbMix = safeDiffusion * fbMix + (1.0f - safeDiffusion) * dOutBand[static_cast<size_t>(i)];
-            const float fb = (g < 0.01f) ? 0.0f : g * fbMix;
+            const float bandMaxRatio = bandActive
+                ? std::max({ cachedBandSLow[static_cast<size_t>(i)],
+                             cachedBandSMid[static_cast<size_t>(i)],
+                             cachedBandSHigh[static_cast<size_t>(i)] })
+                : 1.0f;
+            const float fb = (g * bandMaxRatio < 0.01f) ? 0.0f : g * fbMix;
             const float dIn = inj + fb;
             fdnDelays[static_cast<size_t>(i)].push(dIn);
         }
@@ -1609,12 +1683,14 @@ private:
     std::array<float, 8> cachedFdnLen {};
     std::array<float, 8> cachedFdnG {};
 
-    // v1.5.0 band Decay: per-line crossover filters (200 Hz LP / 2 kHz HP)
-    // and per-line per-band feedback-gain ratios to the nominal gain.
-    // bandActive is false at the defaults (all multipliers 1.0), so the
-    // split is skipped and the output is bit-identical to pre-v1.5.0.
-    std::array<BiquadFilter, 8> bandLp {};
-    std::array<BiquadFilter, 8> bandHp {};
+    // v1.5.0 band Decay: per-line allpass crossover sections
+    // (200 Hz section feeding a 2 kHz section, see
+    // kBandLowCutoffHz) and per-line per-band feedback-gain ratios
+    // to the nominal gain. bandActive is false at the defaults (all
+    // multipliers 1.0), so the split is skipped and the output is
+    // bit-identical to pre-v1.5.0.
+    std::array<OnePoleAllpass, 8> bandApLow {};
+    std::array<OnePoleAllpass, 8> bandApHigh {};
     std::array<float, 8> cachedBandSLow {};
     std::array<float, 8> cachedBandSMid {};
     std::array<float, 8> cachedBandSHigh {};

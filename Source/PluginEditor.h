@@ -205,8 +205,10 @@ private:
     juce::String lastIrName;
     bool isSilentIdle = false;
 
+    // Set from parameterChanged() (possibly the audio thread during
+    // automation playback), consumed by timerCallback(). Atomic flag
+    // only: no message posting from the parameter callback.
     std::atomic<bool> paramsDirty { false };
-    std::atomic<bool> isSilentIdleAtomic { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SDVerbAudioProcessorEditor)
 };

@@ -391,6 +391,7 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     tailDryEnv = 0.0f;
     tailGain = 1.0f;
     tailSamplesSinceDryEnd = 1 << 24;
+    lastTailMode = -1; // force the mode-change reset on the first block
 
     // 8 ms downsampling window for 160-point visualizer
     scopeSamplesPerPoint = std::max(1, static_cast<int>(std::round(0.008 * safeSr)));
@@ -723,6 +724,22 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const float decayMidMult  = decayMidParam->load();
     const float decayHighMult = decayHighParam->load();
     const int   tailMode      = juce::jlimit(0, 2, static_cast<int>(tailModeParam->load()));
+
+    // Tail-mode state reset on every mode change (including
+    // NORMAL -> Reverse / Nonlin and Reverse <-> Nonlin):
+    // updateTailModeGain() only runs while a mode is engaged, so
+    // without this the gain / envelope / hold counter would resume
+    // from whatever an earlier engagement left behind (e.g. Nonlin
+    // cut to silence, switched off, then back on in silence would
+    // stay cut until dry input arrived). Plain member writes only:
+    // audio-thread safe, no allocation.
+    if (tailMode != lastTailMode)
+    {
+        lastTailMode = tailMode;
+        tailGain = 1.0f;
+        tailDryEnv = 0.0f;
+        tailSamplesSinceDryEnd = 1 << 24;
+    }
 
     const bool pdlySync    = pdlySyncParam->load() >= 0.5f;
     const int  pdlyRateIdx = static_cast<int>(pdlyRateParam->load());
@@ -1151,7 +1168,18 @@ void SDVerbAudioProcessor::recallAbSlot(int slot)
 {
     const int s = juce::jlimit(0, 1, slot);
     if (!hasAbSlot(s))
+    {
+        // First click on a never-stored slot (both slots start
+        // uninitialised): seed it with the current state and switch
+        // to it. Returning early here left abActiveSlot on the other
+        // slot, so the editor's timer immediately forced the button
+        // display back and the click appeared to do nothing. Seeding
+        // makes the first A/B switch a no-op sound-wise; edits made
+        // afterwards belong to the newly selected slot, which is the
+        // usual A/B workflow.
+        storeAbSlot(s);
         return;
+    }
     const float lockedMix = getMixLock() ? mixParam->load() : 0.0f;
     apvts.replaceState((s == 0) ? abSlotA : abSlotB);
     if (getMixLock())
@@ -1194,7 +1222,12 @@ void SDVerbAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     if (xml != nullptr)
     {
         xml->setAttribute("currentProgram", currentProgramAtomic.load(std::memory_order_relaxed));
-        xml->setAttribute("userIrPath", userIrPath);
+        {
+            // Snapshot under irLock: setStateInformation() may be
+            // rewriting userIrPath on another thread.
+            const juce::ScopedLock lock(irLock);
+            xml->setAttribute("userIrPath", userIrPath);
+        }
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -1265,13 +1298,23 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             }
             else
             {
-                userIrPath.clear();
+                {
+                    const juce::ScopedLock lock(irLock);
+                    userIrPath.clear();
+                    // Bump the generation as loadUserIrFile() does, so
+                    // a rebuild that snapshotted the old source while
+                    // this restore ran cannot mark itself up to date.
+                    irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
+                }
                 // v1.3.2 (L4 fix): setValue (no host notification) on restore
                 if (auto* param = apvts.getParameter("ir_select"))
                     param->setValue(param->convertTo0to1(2.0f)); // Hall
             }
         }
-        convIrLoaded = false; // force a rebuild on the next timer tick
+        {
+            const juce::ScopedLock lock(irLock);
+            convIrLoaded = false; // force a rebuild on the next timer tick
+        }
     }
 }
 
@@ -1292,38 +1335,51 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     const float sizePct = sizeParam->load();
     const float decaySec = decayParam->load();
     const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
-    const int generation = irSourceGeneration.load(std::memory_order_relaxed);
 
-    // No-op if nothing relevant changed since the last build
-    if (!force
-        && irSelect == lastAppliedIrSelect
-        && irReverse == lastAppliedIrReverse
-        && std::abs(sizePct - lastAppliedConvSize) < 1.0e-4f
-        && std::abs(decaySec - lastAppliedConvDecay) < 1.0e-4f
-        && std::abs(sr - lastAppliedConvSampleRate) < 0.5
-        && generation == lastAppliedIrGeneration
-        && convIrLoaded)
-        return;
-
-    // 1. Source IR: the user file (if selected and loaded), else a built-in
-    //    generated IR. "User File" with no file loaded falls back to Hall.
-    //    v1.3.1: the user IR is truncated to 2.0 s at load time (see
-    //    kMaxUserIrSeconds), so the rebuild below only ever trims from a
-    //    source that is already short; built-in IRs come from the cache
-    //    instead of being regenerated on every Size / Decay change, and
-    //    IRs that are not selected are never generated at all.
+    // Snapshot phase under irLock: the no-op check and the source
+    // copy. The trim / fade / reverse processing below runs on the
+    // local copy without the lock, so a concurrent
+    // setStateInformation() / loadUserIrFile() is only ever delayed
+    // by the copy, never by the processing. If the source changes
+    // while processing, irSourceGeneration moves on and the next
+    // timer tick rebuilds again (lastAppliedIrGeneration below
+    // records the generation this build actually used).
     juce::AudioBuffer<float> source;
     double sourceSr = sr;
-    if (irSelect == 3 && hasUserIr())
+    int generation = 0;
     {
-        source.makeCopyOf(irSourceBuffer);
-        sourceSr = irSourceSampleRate;
-    }
-    else
-    {
-        const int builtInIndex = (irSelect == 3) ? 2 : irSelect;
-        source.makeCopyOf(getBuiltInIr(builtInIndex, sr));
-        sourceSr = sr;
+        const juce::ScopedLock lock(irLock);
+        generation = irSourceGeneration.load(std::memory_order_relaxed);
+
+        // No-op if nothing relevant changed since the last build
+        if (!force
+            && irSelect == lastAppliedIrSelect
+            && irReverse == lastAppliedIrReverse
+            && std::abs(sizePct - lastAppliedConvSize) < 1.0e-4f
+            && std::abs(decaySec - lastAppliedConvDecay) < 1.0e-4f
+            && std::abs(sr - lastAppliedConvSampleRate) < 0.5
+            && generation == lastAppliedIrGeneration
+            && convIrLoaded)
+            return;
+
+        // 1. Source IR: the user file (if selected and loaded), else a built-in
+        //    generated IR. "User File" with no file loaded falls back to Hall.
+        //    v1.3.1: the user IR is truncated to 2.0 s at load time (see
+        //    kMaxUserIrSeconds), so the rebuild below only ever trims from a
+        //    source that is already short; built-in IRs come from the cache
+        //    instead of being regenerated on every Size / Decay change, and
+        //    IRs that are not selected are never generated at all.
+        if (irSelect == 3 && irSourceBuffer.getNumSamples() > 0)
+        {
+            source.makeCopyOf(irSourceBuffer);
+            sourceSr = irSourceSampleRate;
+        }
+        else
+        {
+            const int builtInIndex = (irSelect == 3) ? 2 : irSelect;
+            source.makeCopyOf(getBuiltInIr(builtInIndex, sr));
+            sourceSr = sr;
+        }
     }
 
     // 2. Size trims the IR length (use the first 10-100% of the IR)
@@ -1367,25 +1423,32 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
                                     juce::dsp::Convolution::Trim::no,
                                     juce::dsp::Convolution::Normalise::no);
 
-    lastAppliedIrSelect = irSelect;
-    lastAppliedIrReverse = irReverse;
-    lastAppliedConvSize = sizePct;
-    lastAppliedConvDecay = decaySec;
-    lastAppliedConvSampleRate = sr;
-    lastAppliedIrGeneration = generation;
-    convIrLoaded = true;
+    {
+        const juce::ScopedLock lock(irLock);
+        lastAppliedIrSelect = irSelect;
+        lastAppliedIrReverse = irReverse;
+        lastAppliedConvSize = sizePct;
+        lastAppliedConvDecay = decaySec;
+        lastAppliedConvSampleRate = sr;
+        lastAppliedIrGeneration = generation;
+        convIrLoaded = true;
+    }
 }
 
 const juce::AudioBuffer<float>& SDVerbAudioProcessor::getBuiltInIr(int index, double sampleRate)
 {
+    // Caller must hold irLock (see the declaration): the returned
+    // reference points into the cache.
     const int safeIndex = juce::jlimit(0, 2, index);
     // The cache is per sample rate: a rate change invalidates all three.
     // Only the requested IR is generated; the other two stay empty until
-    // they are selected.
-    if (builtInIrCacheSampleRate != sampleRate
+    // they are selected. The rate comparison uses the same 0.5 Hz
+    // tolerance as the rebuild no-op check, not exact equality.
+    const bool rateChanged = std::abs(builtInIrCacheSampleRate - sampleRate) > 0.5;
+    if (rateChanged
         || builtInIrCache[static_cast<size_t>(safeIndex)].getNumSamples() == 0)
     {
-        if (builtInIrCacheSampleRate != sampleRate)
+        if (rateChanged)
         {
             for (auto& cached : builtInIrCache)
                 cached = juce::AudioBuffer<float>();
@@ -1453,10 +1516,17 @@ bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file, bool notifyHos
     ir.copyFrom(0, 0, temp, 0, 0, numSamples);
     ir.copyFrom(1, 0, temp, reader->numChannels >= 2 ? 1 : 0, 0, numSamples);
 
-    irSourceBuffer = std::move(ir);
-    irSourceSampleRate = reader->sampleRate;
-    userIrPath = file.getFullPathName();
-    irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
+    {
+        // Publish under irLock. The file read above ran without the
+        // lock, and the ir_select change below also stays outside
+        // it: setValueNotifyingHost can run listeners synchronously,
+        // and they must not execute with the lock held.
+        const juce::ScopedLock lock(irLock);
+        irSourceBuffer = std::move(ir);
+        irSourceSampleRate = reader->sampleRate;
+        userIrPath = file.getFullPathName();
+        irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // Select "User File" so the editor and the timer pick the new IR up.
     // v1.3.2 (L4 fix): on the restore path this must not notify the host.
@@ -1472,6 +1542,18 @@ bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file, bool notifyHos
     return true;
 }
 
+bool SDVerbAudioProcessor::hasUserIr() const
+{
+    const juce::ScopedLock lock(irLock);
+    return irSourceBuffer.getNumSamples() > 0;
+}
+
+juce::String SDVerbAudioProcessor::getUserIrPath() const
+{
+    const juce::ScopedLock lock(irLock);
+    return userIrPath;
+}
+
 juce::String SDVerbAudioProcessor::getCurrentIrDisplayName() const
 {
     const int irSelect = (irSelectParam != nullptr)
@@ -1479,7 +1561,8 @@ juce::String SDVerbAudioProcessor::getCurrentIrDisplayName() const
 
     if (irSelect == 3)
     {
-        if (hasUserIr())
+        const juce::ScopedLock lock(irLock);
+        if (irSourceBuffer.getNumSamples() > 0)
             return juce::File(userIrPath).getFileName();
         return "Hall 2.0s (fallback)";
     }

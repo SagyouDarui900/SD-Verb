@@ -124,8 +124,11 @@ public:
     // ir_select must not notify the host while a project is loading, or
     // REAPER may record the change as automation.
     bool loadUserIrFile(const juce::File& file, bool notifyHost = true);
-    bool hasUserIr() const noexcept { return irSourceBuffer.getNumSamples() > 0; }
-    juce::String getUserIrPath() const noexcept { return userIrPath; }
+    // irLock-guarded (see the IR members below): these may be called
+    // from the message thread while setStateInformation() runs on
+    // another thread.
+    bool hasUserIr() const;
+    juce::String getUserIrPath() const;
     // Display name for the current IR ("Room 0.8s", "Hall 2.0s", or the file name)
     juce::String getCurrentIrDisplayName() const;
     // Rebuilds the convolution IR from the current parameters right now
@@ -184,6 +187,8 @@ private:
     // so changing Size / Decay (which rebuilds the effective IR) no longer
     // regenerates up to 2 s of noise with an RNG and a pow() per sample.
     // Only the selected IR is ever generated; unused IRs are not loaded.
+    // Must be called with irLock held: it returns a reference into the
+    // cache, which another thread could otherwise clear mid-copy.
     const juce::AudioBuffer<float>& getBuiltInIr(int index, double sampleRate);
 
     juce::AudioProcessorValueTreeState apvts;
@@ -290,6 +295,17 @@ private:
     // (built-in generated IRs are used instead). The effective IR handed to
     // the convolver is derived from this source by trimming (Size),
     // reversing (ir_reverse) and an exponential fade (Decay).
+    //
+    // irLock guards every member in this block (irSourceBuffer,
+    // irSourceSampleRate, userIrPath, the lastApplied* values,
+    // convIrLoaded and the built-in IR cache). setStateInformation()
+    // may be called from a thread other than the message thread while
+    // the 15 Hz timer rebuilds the IR or the editor reads the display
+    // name, so all accesses go through this lock. processBlock() never
+    // touches these members, so the lock can never block the audio
+    // thread. It is only held for snapshots / assignments, never
+    // across file I/O, IR processing or host notification.
+    mutable juce::CriticalSection irLock;
     juce::AudioBuffer<float> irSourceBuffer;
     double irSourceSampleRate = 44100.0;
     juce::String userIrPath;
@@ -369,6 +385,11 @@ private:
     float tailGainSwellAlpha = 0.999f;     // 150 ms (Reverse swell up)
     float tailGainCutAlpha = 0.999f;       // 40 ms (Nonlin cut)
     int tailSamplesSinceDryEnd = 1 << 24;
+    // Previous block's tail_mode (-1 = none yet). processBlock resets
+    // the three state variables above whenever the mode changes, so
+    // re-enabling Reverse / Nonlin never resumes from stale state
+    // left over from an earlier engagement.
+    int lastTailMode = -1;
 
     // Returns the Tail-mode wet gain for this sample (1.0 in Normal
     // mode). Must be called once per sample, in order, for both paths.

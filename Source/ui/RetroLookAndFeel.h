@@ -316,7 +316,7 @@ public:
     {
         const auto& p = palette();
         const bool on = b.getToggleState();
-        g.setColour(!b.isEnabled() ? p.borderLine : on ? p.textInverted : p.textMain);
+        g.setColour(!b.isEnabled() ? p.textDisabled : on ? p.textInverted : p.textMain);
         // Cap the font size: height-proportional sizing made tall
         // buttons' text huge and ellipsized narrow ones.
         const float fs = juce::jlimit(10.0f, 14.0f * uiScale, static_cast<float>(b.getHeight()) * 0.52f);

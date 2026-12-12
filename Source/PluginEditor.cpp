@@ -15,7 +15,7 @@ struct Layout
 {
     float sc = 1.0f, ox = 0.0f, oy = 0.0f;
     float sidebarW = 164.0f, mainX = 164.0f, mainW = 556.0f;
-    float visH = 152.0f, stripH = 100.0f, stripY = 448.0f;
+    float visH = 152.0f, stripH = 94.0f, stripY = 456.0f;
     float ctrlX = 164.0f, ctrlW = 556.0f, colW = 0.0f;
     float bandY = 0.0f, bandH = 18.0f;
 };
@@ -28,7 +28,7 @@ inline Layout computeLayout(int width, int height)
     l.oy = (height - 560.0f * l.sc) * 0.5f;
     l.sidebarW *= l.sc; l.mainX = l.ox + l.sidebarW; l.mainW *= l.sc;
     l.visH *= l.sc; l.stripH *= l.sc;
-    l.stripY = l.oy + 560.0f * l.sc - l.stripH - 12.0f * l.sc;
+    l.stripY = l.oy + 560.0f * l.sc - l.stripH - 10.0f * l.sc;
     l.ctrlX = l.mainX; l.ctrlW = l.mainW; l.colW = l.ctrlW / 3.0f;
     l.bandY = l.oy + l.visH + 3.0f * l.sc; l.bandH *= l.sc;
     return l;
@@ -509,6 +509,14 @@ void SDVerbAudioProcessorEditor::setupKnob(LabeledKnob& knob, const juce::String
 
 void SDVerbAudioProcessorEditor::mouseUp(const juce::MouseEvent& event)
 {
+    // The mouse listener is registered with child components included
+    // (setupKnob), so right-clicks on a slider's value text box (a
+    // juce::Label child) also arrive here. Those belong to text
+    // editing, not to the host parameter menu: skip them. Right-click
+    // on the knob itself still opens the menu.
+    if (dynamic_cast<juce::Label*>(event.eventComponent) != nullptr)
+        return;
+
     if (event.mods.isPopupMenu() && event.eventComponent != nullptr)
     {
         juce::String paramId = event.eventComponent->getComponentID();
@@ -534,28 +542,23 @@ void SDVerbAudioProcessorEditor::mouseUp(const juce::MouseEvent& event)
 
 void SDVerbAudioProcessorEditor::parameterChanged(const juce::String&, float)
 {
+    // APVTS listeners are notified synchronously on the thread that
+    // changed the parameter, which during host automation playback
+    // is the audio thread. This callback must therefore do nothing
+    // but set an atomic flag: the previous implementation posted a
+    // MessageManager::callAsync from here while silent-idle, which
+    // allocates and locks the message queue on the audio thread
+    // (and queued duplicates until the callback ran).
+    //
+    // Polling only: timerCallback() checks paramsDirty before the
+    // silence check, and the timer never fully stops (2 Hz while
+    // silent-idle), so readouts still refresh during silence. The
+    // trade-off is latency: a parameter change made while
+    // silent-idle reaches the sidebar up to 0.5 s later instead of
+    // immediately. The knob positions themselves are unaffected
+    // (SliderAttachment has its own message-thread delivery), and
+    // the timer returns to 60 Hz as soon as audio is non-silent.
     paramsDirty.store(true, std::memory_order_release);
-
-    if (isSilentIdleAtomic.load(std::memory_order_acquire))
-    {
-        juce::MessageManager::callAsync([safeThis = juce::Component::SafePointer<SDVerbAudioProcessorEditor>(this)]
-        {
-            if (safeThis != nullptr)
-            {
-                if (safeThis->isSilentIdle)
-                {
-                    safeThis->isSilentIdle = false;
-                    safeThis->isSilentIdleAtomic.store(false, std::memory_order_release);
-                    safeThis->startTimerHz(60);
-                }
-                if (safeThis->paramsDirty.exchange(false, std::memory_order_acq_rel))
-                {
-                    safeThis->updateSidebarReadouts();
-                    safeThis->updateVisualizerShape();
-                }
-            }
-        });
-    }
 }
 
 void SDVerbAudioProcessorEditor::updateSidebarReadouts()
@@ -766,7 +769,6 @@ void SDVerbAudioProcessorEditor::timerCallback()
         if (!isSilentIdle)
         {
             isSilentIdle = true;
-            isSilentIdleAtomic.store(true, std::memory_order_release);
             startTimerHz(2);
         }
         return;
@@ -775,7 +777,6 @@ void SDVerbAudioProcessorEditor::timerCallback()
     if (isSilentIdle)
     {
         isSilentIdle = false;
-        isSilentIdleAtomic.store(false, std::memory_order_release);
         startTimerHz(60);
     }
 
@@ -1150,8 +1151,8 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     // band (chamfered, same style as the column headers).
     {
         g.fillRect(mainX, stripY - 2.0f * sc, L.mainW, 1.5f);
-        const auto bandRect = juce::Rectangle<float>(mainX + 10.0f * sc, stripY,
-                                                     L.mainW - 20.0f * sc,
+        const auto bandRect = juce::Rectangle<float>(mainX + 8.0f * sc, stripY,
+                                                     L.mainW - 16.0f * sc,
                                                      18.0f * sc);
         g.setColour(pal.headerBandBg);
         drawChamferedRect(g, bandRect.getX(), bandRect.getY(), bandRect.getWidth(), bandRect.getHeight(), 6.0f * sc);
@@ -1167,10 +1168,13 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     const char* colTitles[3] = { "1. SPACE CORE", "2. GATE & DUCKING", "3. TONE & MIX" };
     for (int i = 0; i < 3; ++i)
     {
-        const auto bandRect = juce::Rectangle<float>(ctrlX + colW * static_cast<float>(i) + 4.0f * sc,
-                                                     bandY,
-                                                     colW - 8.0f * sc,
-                                                     bandH);
+        // Outer bands end on the shared 8*sc content frame (same left/
+        // right lines as the bottom strip); inner edges keep the 4*sc
+        // gap to the column dividers.
+        const float bandX = ctrlX + colW * static_cast<float>(i)
+                          + (i == 0 ? 8.0f : 4.0f) * sc;
+        const float bandW = colW - (i == 1 ? 8.0f : 12.0f) * sc;
+        const auto bandRect = juce::Rectangle<float>(bandX, bandY, bandW, bandH);
         g.setColour(pal.headerBandBg);
         drawChamferedRect(g, bandRect.getX(), bandRect.getY(), bandRect.getWidth(), bandRect.getHeight(), 6.0f * sc);
 
@@ -1237,13 +1241,14 @@ void SDVerbAudioProcessorEditor::resized()
     }
 
     // Bottom-right 3 Columns, 4 equal rows each (v1.5.0), shortened
-    // for the v1.3.0 bottom strip (100 px, 12 px bottom margin).
+    // for the v1.3.0 bottom strip (94 px, 10 px bottom margin,
+    // 16 px gap above the strip; the reclaimed pixels go to rowH).
     // The sidebar bottom is decor / whitespace now (no theme buttons).
     const int stripH = juce::roundToInt(L.stripH);
     const int ctrlX = sidebarW;
-    const int ctrlY = visH + juce::roundToInt(25.0f * scaleY);
+    const int ctrlY = visH + juce::roundToInt(22.0f * scaleY);
     const int ctrlW = getWidth() - sidebarW;
-    const int ctrlH = getHeight() - ctrlY - stripH - juce::roundToInt(24.0f * scaleY);
+    const int ctrlH = getHeight() - ctrlY - stripH - juce::roundToInt(26.0f * scaleY); // 16 gap + 10 bottom
     const int colW  = ctrlW / 3;
 
     auto placeKnob = [this, scaleY](LabeledKnob& k, juce::Rectangle<int> cell)
@@ -1252,7 +1257,7 @@ void SDVerbAudioProcessorEditor::resized()
         // from the label/text box goes to the rotary area, which is
         // what limits the knob diameter in these short cells.
         const int lblH = juce::roundToInt(12.0f * scaleY);
-        k.label.setFont(lookAndFeel.monoFont(juce::jmax(10.0f, 11.5f * scaleY)));
+        k.label.setFont(lookAndFeel.monoFont(juce::jmax(10.0f, 11.0f * scaleY)));
         k.label.setBounds(cell.removeFromTop(lblH));
         k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false,
                                  k.slider.getTextBoxWidth(),
@@ -1263,9 +1268,9 @@ void SDVerbAudioProcessorEditor::resized()
     // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific
     // row 3 + v1.5.0 Diffusion row 4). All rows share one height.
     {
-        auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX, ctrlY, colW, ctrlH).reduced(juce::roundToInt(8.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
-        modeBox.setBounds(topBar.reduced(2, 0));
+        modeBox.setBounds(topBar.reduced(juce::roundToInt(2.0f * scaleX), 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
         const int rowH = col.getHeight() / 4;
@@ -1292,13 +1297,13 @@ void SDVerbAudioProcessorEditor::resized()
             const int lblH = juce::roundToInt(13.0f * scaleY);
             irSelectLabel.setFont(lookAndFeel.monoFont(juce::jmax(10.0f, 11.5f * scaleY)));
             irSelectLabel.setBounds(row3Left.removeFromTop(lblH));
-            irSelectBox.setBounds(row3Left.removeFromTop(juce::roundToInt(24.0f * scaleY)).reduced(2, 0));
+            irSelectBox.setBounds(row3Left.removeFromTop(juce::roundToInt(22.0f * scaleY)).reduced(juce::roundToInt(2.0f * scaleX), 0));
 
-            auto btnTop = row3Right.removeFromTop(juce::roundToInt(24.0f * scaleY));
-            irLoadButton.setBounds(btnTop.reduced(2, 0));
+            auto btnTop = row3Right.removeFromTop(juce::roundToInt(22.0f * scaleY));
+            irLoadButton.setBounds(btnTop.reduced(juce::roundToInt(2.0f * scaleX), 0));
             row3Right.removeFromTop(juce::roundToInt(4.0f * scaleY));
-            auto btnBottom = row3Right.removeFromTop(juce::roundToInt(24.0f * scaleY));
-            irReverseButton.setBounds(btnBottom.reduced(2, 0));
+            auto btnBottom = row3Right.removeFromTop(juce::roundToInt(22.0f * scaleY));
+            irReverseButton.setBounds(btnBottom.reduced(juce::roundToInt(2.0f * scaleX), 0));
         }
 
         // Row 4 (v1.5.0): Diffusion, FDN cores only (hidden otherwise)
@@ -1309,11 +1314,11 @@ void SDVerbAudioProcessorEditor::resized()
     // Column 2: GATE & DUCKING (2 toggle buttons + 4 rows of knobs).
     // All rows share one height; v1.5.0 row 4 is the Tail Mode combo.
     {
-        auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX + colW, ctrlY, colW, ctrlH).reduced(juce::roundToInt(8.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
-        gateActiveButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
-        holdSyncButton.setBounds(topBar.reduced(2, 0));
+        gateActiveButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        holdSyncButton.setBounds(topBar.reduced(juce::roundToInt(2.0f * scaleX), 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
         const int rowH = col.getHeight() / 4;
@@ -1333,19 +1338,19 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(duckReleaseKnob, row3);
         // Row 4 (v1.5.0): Tail Mode, full-width combo, vertically centred
         auto row4 = col;
-        const int comboH = juce::roundToInt(24.0f * scaleY);
+        const int comboH = juce::roundToInt(22.0f * scaleY);
         row4.removeFromTop((row4.getHeight() - comboH) / 2);
-        tailModeBox.setBounds(row4.removeFromTop(comboH).reduced(2, 0));
+        tailModeBox.setBounds(row4.removeFromTop(comboH).reduced(juce::roundToInt(2.0f * scaleX), 0));
     }
 
     // Column 3: TONE & MIX (2 toggle buttons + 4 rows of knobs).
     // All rows share one height; v1.5.0 row 4 is Band Decay, three across.
     {
-        auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, colW, ctrlH).reduced(juce::roundToInt(6.0f * scaleX), 0);
+        auto col = juce::Rectangle<int>(ctrlX + colW * 2, ctrlY, ctrlW - colW * 2, ctrlH).reduced(juce::roundToInt(8.0f * scaleX), 0);
         auto topBar = col.removeFromTop(juce::roundToInt(22.0f * scaleY));
         const int halfBtnW = topBar.getWidth() / 2;
-        pdlySyncButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(2, 0));
-        lofiButton.setBounds(topBar.reduced(2, 0));
+        pdlySyncButton.setBounds(topBar.removeFromLeft(halfBtnW).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        lofiButton.setBounds(topBar.reduced(juce::roundToInt(2.0f * scaleX), 0));
         col.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
         const int rowH = col.getHeight() / 4;
@@ -1369,24 +1374,25 @@ void SDVerbAudioProcessorEditor::resized()
     }
 
     // v1.3.0 bottom strip: "4. WET & SYNC" section header (painted) +
-    // buttons row + knobs. v1.5.0: 100 px high, 12 px bottom margin,
-    // 10 px right margin (was 112 px / 6 px / 4 px: the LIMIT button
-    // touched the frame and the knob values sat on the bottom edge).
+    // buttons row + knobs. 94 px high, 10 px bottom margin, 8 px side
+    // margins matching the middle columns' outer frame, so SIZE/FREEZE
+    // and D-HIGH/LIMIT share the same left/right lines (element inset
+    // 2*sc included).
     {
-        const int stripY = getHeight() - stripH - juce::roundToInt(12.0f * scaleY);
+        const int stripY = getHeight() - stripH - juce::roundToInt(10.0f * scaleY);
         auto strip = juce::Rectangle<int>(sidebarW, stripY, getWidth() - sidebarW, stripH)
-                         .reduced(juce::roundToInt(10.0f * scaleX), 0);
+                         .reduced(juce::roundToInt(8.0f * scaleX), 0);
         strip.removeFromTop(juce::roundToInt(18.0f * scaleY)); // header band (painted in paint())
         auto btnRow = strip.removeFromTop(juce::roundToInt(22.0f * scaleY));
         // Unequal shares: the DUCK combo ("DUCK: 2-STAGE") and the
         // DECAY sync button have the longest texts and ellipsized at an
         // equal fifth each ("DUCK: SING...").
         const int rowW = btnRow.getWidth();
-        freezeButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.17f)).reduced(2, 0));
-        decaySyncButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.23f)).reduced(2, 0));
-        bpmHostButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.16f)).reduced(2, 0));
-        duckModeBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.28f)).reduced(2, 0));
-        outLimitButton.setBounds(btnRow.reduced(2, 0));
+        freezeButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.17f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        decaySyncButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.23f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        bpmHostButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.16f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        duckModeBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.28f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        outLimitButton.setBounds(btnRow.reduced(juce::roundToInt(2.0f * scaleX), 0));
         strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
         const int knobW = strip.getWidth() / 7;
