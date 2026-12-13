@@ -11,15 +11,18 @@ namespace sdverb
 {
 
 /**
- * Custom rotary slider that supports:
- *  - Double-click: reset to default value (handled by Slider)
+ * Custom rotary slider, same drag handling as SD-Tune / SD-Duck.
+ * The value is tracked incrementally (accumulatedNorm + per-event
+ * delta) instead of through juce::Slider's drag-start mapping, so
+ * pressing or releasing Shift mid-drag changes only the sensitivity
+ * of the following movement and never makes the value jump.
+ *  - Left drag: normal sensitivity (250 px sweep)
+ *  - Shift + Drag: fine adjustment (2500 px sweep, 10x finer)
+ *  - Double-click / Ctrl + Click: reset to default value
  *  - Shift + Double-click / Alt + Click: inline text entry without resetting value
- *  - Shift + Drag: fine adjustment (10x drag distance for a full sweep).
- *    JUCE has no Shift fine-drag for rotary sliders, so the drag
- *    sensitivity is set at mouseDown time (before Slider records the
- *    drag anchor) and restored on mouseUp. Shift pressed mid-drag
- *    takes effect on the next drag.
  *  - Right-click: suppresses accidental knob drag so host context menu opens cleanly
+ *    (the editor opens the menu in mouseUp; right-clicks on the value
+ *    text box are skipped there and stay with text editing)
  */
 class RetroSlider : public juce::Slider
 {
@@ -34,9 +37,37 @@ public:
         if (e.mods.isPopupMenu())
             return;
 
-        // Fine drag: 250 px is JUCE's default full-sweep distance.
-        setMouseDragSensitivity(e.mods.isShiftDown() ? 2500 : 250);
+        if (e.mods.isCtrlDown() && isDoubleClickReturnEnabled())
+        {
+            startedDragging();
+            setValue(getDoubleClickReturnValue(), juce::sendNotificationSync);
+            stoppedDragging();
+            wasCtrlReset = true;
+            return;
+        }
+
+        wasCtrlReset = false;
+        accumulatedNorm = valueToProportionOfLength(getValue());
+        lastDragPos = e.position;
         juce::Slider::mouseDown(e);
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (!isEnabled() || e.mods.isPopupMenu() || e.mods.isAltDown() || e.mods.isCtrlDown())
+            return;
+
+        const float dx = e.position.x - lastDragPos.x;
+        const float dy = lastDragPos.y - e.position.y;
+        lastDragPos = e.position;
+
+        // Shift = 10x finer drag (250 -> 2500 px per full range), the
+        // same sensitivities as before; only the increment changes.
+        const double pixelsPerFullSweep = e.mods.isShiftDown() ? 2500.0 : 250.0;
+        const double deltaNorm = static_cast<double>(dx + dy) / pixelsPerFullSweep;
+        accumulatedNorm = juce::jlimit(0.0, 1.0, accumulatedNorm + deltaNorm);
+        setValue(snapValue(proportionOfLengthToValue(accumulatedNorm), notDragging),
+                 juce::sendNotificationSync);
     }
 
     void mouseDoubleClick(const juce::MouseEvent& e) override
@@ -47,17 +78,27 @@ public:
             return;
         }
         juce::Slider::mouseDoubleClick(e);
+        accumulatedNorm = valueToProportionOfLength(getValue());
     }
 
     void mouseUp(const juce::MouseEvent& e) override
     {
-        setMouseDragSensitivity(250);
-
         if (e.mods.isPopupMenu())
             return;
 
+        if (wasCtrlReset)
+        {
+            wasCtrlReset = false;
+            return;
+        }
+
         juce::Slider::mouseUp(e);
     }
+
+private:
+    juce::Point<float> lastDragPos {};
+    double accumulatedNorm = 0.0;
+    bool wasCtrlReset = false;
 };
 
 } // namespace sdverb

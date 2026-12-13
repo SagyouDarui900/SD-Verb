@@ -444,6 +444,12 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
 {
     stopTimer();
 
+    // Close any open popup menu (host parameter context menu shown
+    // via showMenuAsync in mouseUp, combo box popups) before the
+    // LookAndFeel member is destroyed, so no menu window can
+    // outlive the lookAndFeel it references.
+    juce::PopupMenu::dismissAllActiveMenus();
+
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
                       &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
