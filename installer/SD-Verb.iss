@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.6"
+  #define MyAppVersion "1.5.7"
 #endif
 #ifndef Vst3SourceDir
   #define Vst3SourceDir "..\build\SDVerb_artefacts\Release\VST3\SD-Verb.vst3"
