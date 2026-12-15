@@ -69,11 +69,15 @@ public:
         const auto scopeBounds = bounds.withTrimmedRight(guideWidth + 2.0f).reduced(6.0f, 6.0f);
         const auto guideBounds = bounds.removeFromRight(guideWidth).reduced(6.0f, 6.0f);
 
-        // Crisp 2 px solid divider between Scope and Shape Guide,
-        // pixel-snapped so it does not smear over two columns.
+        // Crisp solid divider between Scope and Shape Guide: the
+        // width is the main line width rounded to whole pixels and
+        // the centre is snapped for that width, so both edges land
+        // on pixel boundaries and it does not smear over two columns.
         // v1.5.0: auxiliary divider, so it uses the neutral grey
         g.setColour(pal.borderLine);
-        g.fillRect(decor::snapEven(guideBounds.getX() - 7.0f), 0.0f, 2.0f, bounds.getHeight());
+        const float dividerW = juce::jmax(1.0f, std::round(sd::ui::kLineMain * decorScale));
+        const float dividerCx = sd::ui::snapForWidth(guideBounds.getX() - 6.0f, dividerW);
+        g.fillRect(dividerCx - dividerW * 0.5f, 0.0f, dividerW, bounds.getHeight());
 
         paintScope(g, scopeBounds, pal);
         paintShapeGuide(g, guideBounds, pal);
@@ -82,8 +86,8 @@ public:
         // cached 45-degree links / corner ticks (borderLine) and vias
         // (subDecor emphasis).
         g.setColour(pal.borderLine);
-        g.strokePath(scopeGuideDecorPath, decor::strokeType(1.0f, decorScale));
-        g.strokePath(cornerDecorPath, decor::strokeType(1.0f, decorScale));
+        g.strokePath(scopeGuideDecorPath, sd::ui::strokeType(sd::ui::kLineSub, decorScale));
+        g.strokePath(cornerDecorPath, sd::ui::strokeType(sd::ui::kLineSub, decorScale));
         g.setColour(pal.subDecor);
         for (const auto& v : { dividerViaTop, dividerViaBottom })
             g.fillEllipse(v.x - 1.8f * decorScale, v.y - 1.8f * decorScale, 3.6f * decorScale, 3.6f * decorScale);
@@ -92,7 +96,7 @@ public:
     }
 
 private:
-    void paintScope(juce::Graphics& g, const juce::Rectangle<float>& area, const ColorPalette& pal)
+    void paintScope(juce::Graphics& g, const juce::Rectangle<float>& area, const sd::ui::ThemePalette& pal)
     {
         if (area.getWidth() <= 4.0f || area.getHeight() <= 4.0f)
             return;
@@ -116,30 +120,41 @@ private:
                          juce::Justification::centred, 1, 0.85f);
 
         // Reserve left gutter for dB scale labels and top padding below
-        // header badge. 44 px (was 34): "-24 dB" / "-48 dB" at mono
-        // 10.5 pt are ~38 px wide and clipped to "-24 d" in 30 px.
-        const float labelW = 44.0f;
-        const auto plotArea = area.withTrimmedLeft(labelW).withTrimmedTop(24.0f);
+        // header badge. 44 px at scale 1 (was 34): "-24 dB" / "-48 dB"
+        // at mono 10.5 pt are ~38 px wide and clipped to "-24 d" in
+        // 30 px. The gutter and the label font scale with decorScale
+        // together so the labels keep fitting; the top trim is the
+        // badge height plus half the label height so the "0 dB"
+        // label never overlaps the badge.
+        const float labelW = 44.0f * decorScale;
+        const auto plotArea = area.withTrimmedLeft(labelW).withTrimmedTop(17.0f + 7.0f * decorScale);
         if (plotArea.getWidth() <= 4.0f || plotArea.getHeight() <= 4.0f)
             return;
 
         // Solid grid lines (0 dB, -24 dB, -48 dB)
         // v1.5.0: auxiliary scale lines use the neutral grey; the
-        // accent is reserved for the waveform and the duck bar
+        // accent is reserved for the waveform and the duck bar.
+        // Hairlines are drawn as exactly 1 physical pixel (not a
+        // hierarchy line width): width 1.0f / renderScale, centred
+        // on a physical pixel centre via snapForWidthScaled, so
+        // they stay crisp and do not thicken with decorScale or
+        // the display scale.
         g.setColour(pal.borderLine);
+        const float renderScale = juce::Component::getApproximateScaleFactorForComponent(this);
+        const float hairW = 1.0f / renderScale;
         const float y0db  = plotArea.getY();
         const float y24db = plotArea.getY() + plotArea.getHeight() * 0.4f;
         const float y48db = plotArea.getY() + plotArea.getHeight() * 0.8f;
-        g.drawHorizontalLine(static_cast<int>(y0db),  plotArea.getX(), plotArea.getRight());
-        g.drawHorizontalLine(static_cast<int>(y24db), plotArea.getX(), plotArea.getRight());
-        g.drawHorizontalLine(static_cast<int>(y48db), plotArea.getX(), plotArea.getRight());
+        g.drawLine(plotArea.getX(), sd::ui::snapForWidthScaled(y0db,  hairW, renderScale), plotArea.getRight(), sd::ui::snapForWidthScaled(y0db,  hairW, renderScale), hairW);
+        g.drawLine(plotArea.getX(), sd::ui::snapForWidthScaled(y24db, hairW, renderScale), plotArea.getRight(), sd::ui::snapForWidthScaled(y24db, hairW, renderScale), hairW);
+        g.drawLine(plotArea.getX(), sd::ui::snapForWidthScaled(y48db, hairW, renderScale), plotArea.getRight(), sd::ui::snapForWidthScaled(y48db, hairW, renderScale), hairW);
 
         // dB scale labels on the left
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.monoFont(10.5f));
-        g.drawText("0 dB",   juce::Rectangle<float>(area.getX(), y0db - 6.0f,  labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
-        g.drawText("-24 dB", juce::Rectangle<float>(area.getX(), y24db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
-        g.drawText("-48 dB", juce::Rectangle<float>(area.getX(), y48db - 6.0f, labelW - 4.0f, 12.0f), juce::Justification::centredRight, false);
+        g.setFont(lookAndFeel.monoFont(10.5f * decorScale));
+        g.drawText("0 dB",   juce::Rectangle<float>(area.getX(), y0db - 6.0f * decorScale,  labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
+        g.drawText("-24 dB", juce::Rectangle<float>(area.getX(), y24db - 6.0f * decorScale, labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
+        g.drawText("-48 dB", juce::Rectangle<float>(area.getX(), y48db - 6.0f * decorScale, labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
 
         auto ampToY = [&plotArea](float amp) -> float
         {
@@ -184,15 +199,22 @@ private:
         g.setColour(pal.subDecor);
         g.fillPath(dryPath);
 
-        // Layer 2: Wet reverb (opaque mainAccent + crisp 1.5px dark/inverted contour)
+        // Layer 2: Wet reverb (opaque mainAccent + crisp dark contour)
         g.setColour(pal.mainAccent);
         g.fillPath(wetFillPath);
         g.setColour(pal.textMain);
-        g.strokePath(wetStrokePath, juce::PathStrokeType(1.5f));
+        g.strokePath(wetStrokePath, sd::ui::strokeType(sd::ui::kLineMid, decorScale));
 
-        // Baseline crisp border
+        // Baseline crisp border. As the plot rectangle's bottom
+        // edge it is inset by half its width before snapping, so
+        // the stroke sits fully inside the plot rect with its
+        // bottom edge flush with the plot bottom (frame-edge
+        // treatment shared with SD-Duck), instead of straddling
+        // the edge with half the stroke below it.
+        const float baseW = sd::ui::strokeWidth(sd::ui::kLineMid, decorScale);
+        const float baseY = sd::ui::snapForWidth(plotArea.getBottom() - baseW * 0.5f, baseW);
         g.setColour(pal.textMain);
-        g.drawLine(plotArea.getX(), plotArea.getBottom(), plotArea.getRight(), plotArea.getBottom(), 1.5f);
+        g.drawLine(plotArea.getX(), baseY, plotArea.getRight(), baseY, baseW);
 
         // Top Ducking Gain Bar (opaque high-contrast drop-down bar)
         const float duckGain = juce::jlimit(0.0f, 1.0f, processor.getDuckGainAtomic());
@@ -208,79 +230,84 @@ private:
         if (cachedGateActive)
         {
             const float normThresh = juce::jlimit(0.0f, 1.0f, (cachedGateThreshDb + 60.0f) / 60.0f);
-            const float threshY = plotArea.getBottom() - normThresh * plotArea.getHeight();
+            const float dashW = sd::ui::strokeWidth(sd::ui::kLineSub, decorScale);
+            const float threshY = sd::ui::snapForWidth(plotArea.getBottom() - normThresh * plotArea.getHeight(), dashW);
             const float dashes[2] = { 4.0f, 3.0f };
             g.setColour(pal.textMain);
-            g.drawDashedLine(juce::Line<float>(plotArea.getX(), threshY, plotArea.getRight(), threshY), dashes, 2, 1.2f);
+            g.drawDashedLine(juce::Line<float>(plotArea.getX(), threshY, plotArea.getRight(), threshY), dashes, 2, dashW);
         }
 
         // v1.5.0: scope window length, moved out of the header badge.
         // Tiny neutral-grey caption at the top right inside the plot,
         // drawn last so it stays readable over the waveform.
         g.setColour(pal.borderLine);
-        g.setFont(lookAndFeel.monoFont(8.5f));
-        g.drawText("(1.28 s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f, plotArea.getY() + 1.0f, 42.0f, 10.0f),
+        g.setFont(lookAndFeel.monoFont(8.5f * decorScale));
+        g.drawText("(1.28 s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f * decorScale, plotArea.getY() + 1.0f * decorScale, 42.0f * decorScale, 10.0f * decorScale),
                    juce::Justification::centredRight, false);
     }
 
-    void paintShapeGuide(juce::Graphics& g, const juce::Rectangle<float>& area, const ColorPalette& pal)
+    void paintShapeGuide(juce::Graphics& g, const juce::Rectangle<float>& area, const sd::ui::ThemePalette& pal)
     {
         if (area.getWidth() <= 4.0f || area.getHeight() <= 4.0f)
             return;
 
-        // Top capsule header badge: SHAPE GUIDE
-        const float badgeH = 17.0f;
-        const float badgeW = juce::jmin(112.0f, area.getWidth() - 16.0f);
+        const float ds = decorScale;
+
+        // Top capsule header badge: SHAPE GUIDE. The badge geometry
+        // scales with decorScale like its font; rebuildShapePath
+        // reserves the matching top trim for the shape plot.
+        const float badgeH = 17.0f * ds;
+        const float badgeW = juce::jmin(112.0f * ds, area.getWidth() - 16.0f * ds);
         const auto badgeRect = juce::Rectangle<float>(area.getX(), area.getY(), badgeW, badgeH);
         g.setColour(pal.headerBandBg);
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
         g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.displayFont(9.8f));
-        g.drawFittedText("SHAPE GUIDE", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
+        g.setFont(lookAndFeel.displayFont(9.8f * ds));
+        g.drawFittedText("SHAPE GUIDE", badgeRect.reduced(6.0f * ds, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
         // Y2K vector decor on right edge: cached double parallel
-        // 45-degree bent lines (2.0 px main + 1.0 px auxiliary,
-        // borderLine) and a stepped fade via array (mainAccent).
+        // 45-degree bent lines (main + auxiliary, borderLine) and a
+        // stepped fade via array (mainAccent).
         {
             g.setColour(pal.borderLine);
-            g.strokePath(guideDecorMainPath, decor::strokeType(2.0f, decorScale));
-            g.strokePath(guideDecorAuxPath, decor::strokeType(1.0f, decorScale));
+            g.strokePath(guideDecorMainPath, sd::ui::strokeType(sd::ui::kLineMain, ds));
+            g.strokePath(guideDecorAuxPath, sd::ui::strokeType(sd::ui::kLineSub, ds));
 
-            const float viaCx = area.getRight() - 8.0f * decorScale;
-            const float viaFirstCy = area.getY() + 62.0f * decorScale;
-            if (viaFirstCy + 33.0f * decorScale < area.getBottom() - 20.0f * decorScale)
-                decor::drawFadeVias(g, viaCx, viaFirstCy, 11.0f * decorScale,
-                                    3.25f * decorScale, decor::strokeWidth(1.5f, decorScale),
-                                    pal.mainAccent);
+            const float viaCx = area.getRight() - 8.0f * ds;
+            const float viaFirstCy = area.getY() + 62.0f * ds;
+            if (viaFirstCy + 33.0f * ds < area.getBottom() - 20.0f * ds)
+                sd::ui::drawFadeVias(g, viaCx, viaFirstCy, 11.0f, ds, pal.mainAccent);
         }
 
         // Cached opaque envelope shape
         g.setColour(pal.subDecor);
         g.fillPath(cachedShapeFill);
         g.setColour(pal.mainAccent);
-        g.strokePath(cachedShapeStroke, juce::PathStrokeType(2.0f));
+        g.strokePath(cachedShapeStroke, sd::ui::strokeType(sd::ui::kLineMain, ds));
 
         // Stereo Width Bar at bottom: L --- C --- R
-        const auto widthBarArea = area.toNearestInt().removeFromBottom(20).toFloat();
+        const auto widthBarArea = area.toNearestInt().removeFromBottom(juce::roundToInt(20.0f * ds)).toFloat();
         const float midX = widthBarArea.getCentreX();
         const float midY = widthBarArea.getCentreY();
-        const float maxHalfW = (widthBarArea.getWidth() - 28.0f) * 0.5f;
+        const float maxHalfW = (widthBarArea.getWidth() - 28.0f * ds) * 0.5f;
         const float curHalfW = maxHalfW * juce::jlimit(0.0f, 1.0f, cachedWidthPercent / 200.0f);
 
+        const float barW = sd::ui::strokeWidth(sd::ui::kLineMain, ds);
+        const float barY = sd::ui::snapForWidth(midY, barW);
         g.setColour(pal.borderLine);
-        g.drawLine(midX - maxHalfW, midY, midX + maxHalfW, midY, 2.0f);
+        g.drawLine(midX - maxHalfW, barY, midX + maxHalfW, barY, barW);
 
         g.setColour(pal.mainAccent);
-        g.drawLine(midX - curHalfW, midY, midX + curHalfW, midY, 3.0f);
+        g.drawLine(midX - curHalfW, barY, midX + curHalfW, barY, barW * 1.5f);
         g.setColour(pal.textMain);
-        g.fillEllipse(midX - 2.8f, midY - 2.8f, 5.6f, 5.6f);
+        g.fillEllipse(midX - 2.8f * ds, barY - 2.8f * ds, 5.6f * ds, 5.6f * ds);
 
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.monoFont(11.0f));
-        g.drawText("L", juce::Rectangle<float>(widthBarArea.getX(), midY - 7.0f, 14.0f, 14.0f), juce::Justification::centredLeft, false);
-        g.drawText("R", juce::Rectangle<float>(widthBarArea.getRight() - 14.0f, midY - 7.0f, 14.0f, 14.0f), juce::Justification::centredRight, false);
+        g.setFont(lookAndFeel.monoFont(11.0f * ds));
+        g.drawText("L", juce::Rectangle<float>(widthBarArea.getX(), midY - 7.0f * ds, 14.0f * ds, 14.0f * ds), juce::Justification::centredLeft, false);
+        g.drawText("R", juce::Rectangle<float>(widthBarArea.getRight() - 14.0f * ds, midY - 7.0f * ds, 14.0f * ds, 14.0f * ds), juce::Justification::centredRight, false);
     }
 
     juce::Rectangle<float> guideArea() const
@@ -306,6 +333,8 @@ private:
         // survive resizing.
         decorScale = juce::jmin(W / 556.0f, H / 152.0f);
         const float vs = decorScale;
+        const float mainW = sd::ui::strokeWidth(sd::ui::kLineMain, vs);
+        const float auxW  = sd::ui::strokeWidth(sd::ui::kLineSub, vs);
 
         // Guide right-edge double parallel 45-degree bent lines. The
         // auxiliary line is offset exactly 3.5 px (perpendicular) from
@@ -315,58 +344,86 @@ private:
         // spacing is identical on horizontal, diagonal and vertical
         // sections. (The previous offsets made the diagonals run at
         // dx=12, dy=16 and dx=7, dy=12 -- not 45 degrees at all.)
+        // Each line's axis-aligned runs are snapped with snapForWidth
+        // for its own width, and the 45-degree endpoints are derived
+        // from the snapped runs so dx == dy holds; the perpendicular
+        // spacing between the two lines can therefore vary by up to
+        // 1 px from 3.5*vs at non-integer scales.
         const auto area = guideArea();
         {
             const float rx = area.getRight() - 3.0f * vs;
             const float topY = area.getY() + 3.0f * vs;
-            const float bendY1 = topY + 26.0f * vs;
             const float botY = area.getBottom() - 28.0f * vs;
-            const float off = 3.5f * vs;
-            const float shift = decor::kTan22_5 * off;      // bend vertex shift
+            const float off = sd::ui::kFrameGap * vs;
+            const float shift = sd::ui::kTan22_5 * off;      // bend vertex shift
+            const float startX = sd::ui::snapEven(area.getRight() - 26.0f * vs);
+            const float endY = sd::ui::snapEven(botY);
 
-            // Main line (2.0 px).
-            guideDecorMainPath.startNewSubPath(area.getRight() - 26.0f * vs, topY);
-            guideDecorMainPath.lineTo(rx - 12.0f * vs, topY);
-            guideDecorMainPath.lineTo(rx, topY + 12.0f * vs);
-            guideDecorMainPath.lineTo(rx, bendY1);
-            guideDecorMainPath.lineTo(rx - 12.0f * vs, bendY1 + 12.0f * vs);
-            guideDecorMainPath.lineTo(rx - 12.0f * vs, botY);
+            // Main line.
+            const float mTopY = sd::ui::snapForWidth(topY, mainW);
+            const float mRx = sd::ui::snapForWidth(rx, mainW);
+            const float mBendY = mTopY + 26.0f * vs;
+            guideDecorMainPath.startNewSubPath(startX, mTopY);
+            guideDecorMainPath.lineTo(mRx - 12.0f * vs, mTopY);
+            guideDecorMainPath.lineTo(mRx, mTopY + 12.0f * vs);
+            guideDecorMainPath.lineTo(mRx, mBendY);
+            guideDecorMainPath.lineTo(mRx - 12.0f * vs, mBendY + 12.0f * vs);
+            guideDecorMainPath.lineTo(mRx - 12.0f * vs, endY);
 
-            // Auxiliary line (1.0 px), 3.5 px inside the main line.
-            guideDecorAuxPath.startNewSubPath(area.getRight() - 26.0f * vs, topY + off);
-            guideDecorAuxPath.lineTo(rx - 12.0f * vs - shift, topY + off);
-            guideDecorAuxPath.lineTo(rx - off, topY + 12.0f * vs + shift);
-            guideDecorAuxPath.lineTo(rx - off, bendY1 - shift);
-            guideDecorAuxPath.lineTo(rx - 12.0f * vs - off, bendY1 + 12.0f * vs - shift);
-            guideDecorAuxPath.lineTo(rx - 12.0f * vs - off, botY);
+            // Auxiliary line, 3.5 px inside the main line. The first
+            // diagonal runs 12*vs + shift - off per axis, the second
+            // 12*vs per axis (the bend vertex shifts differ because
+            // the second bend turns the other way).
+            const float aTopY = sd::ui::snapForWidth(topY + off, auxW);
+            const float aRx = sd::ui::snapForWidth(rx - off, auxW);
+            const float d1 = 12.0f * vs + shift - off;
+            const float aBendY = aTopY + 26.0f * vs - shift - off;
+            guideDecorAuxPath.startNewSubPath(startX, aTopY);
+            guideDecorAuxPath.lineTo(aRx - d1, aTopY);
+            guideDecorAuxPath.lineTo(aRx, aTopY + d1);
+            guideDecorAuxPath.lineTo(aRx, aBendY);
+            guideDecorAuxPath.lineTo(aRx - 12.0f * vs, aBendY + 12.0f * vs);
+            guideDecorAuxPath.lineTo(aRx - 12.0f * vs, endY);
         }
 
         // Zone C: 45-degree links + vias at the top/bottom ends of the
         // scope/guide divider. The divider sits in the 14 px gap
-        // between the scope plot and the guide panel.
+        // between the scope plot and the guide panel. Each link's
+        // start point is snapped to whole pixels and the 45-degree
+        // end is derived from it (8*vs on both axes).
         {
             const float divX = area.getX() - 6.5f;
-            scopeGuideDecorPath.startNewSubPath(divX - 4.0f * vs, 8.0f * vs);
-            scopeGuideDecorPath.lineTo(divX + 4.0f * vs, 16.0f * vs);
-            scopeGuideDecorPath.startNewSubPath(divX + 4.0f * vs, H - 16.0f * vs);
-            scopeGuideDecorPath.lineTo(divX - 4.0f * vs, H - 8.0f * vs);
-            dividerViaTop = { divX - 4.0f * vs, 8.0f * vs };
-            dividerViaBottom = { divX - 4.0f * vs, H - 8.0f * vs };
+            const float run = 8.0f * vs;
+            const float tx = sd::ui::snapEven(divX - 4.0f * vs);
+            const float ty = sd::ui::snapEven(8.0f * vs);
+            scopeGuideDecorPath.startNewSubPath(tx, ty);
+            scopeGuideDecorPath.lineTo(tx + run, ty + run);
+            const float bx = sd::ui::snapEven(divX + 4.0f * vs);
+            const float by = sd::ui::snapEven(H - 16.0f * vs);
+            scopeGuideDecorPath.startNewSubPath(bx, by);
+            scopeGuideDecorPath.lineTo(bx - run, by + run);
+            dividerViaTop = { tx, ty };
+            dividerViaBottom = { bx - run, by + run };
         }
 
         // Zone D: 45-degree corner ticks + vias at the four corners of
         // the visualizer, in the free margins clear of badges, labels
-        // and plots.
-        auto addCorner = [&](int i, float x1, float y1, float x2, float y2, float vx, float vy)
+        // and plots. Start points are snapped to whole pixels; the
+        // tick ends are derived (4*vs on both axes).
+        auto addCorner = [&](int i, float x1, float y1, float dx, float dy, bool viaAtStart)
         {
-            cornerDecorPath.startNewSubPath(x1, y1);
-            cornerDecorPath.lineTo(x2, y2);
-            cornerVias[static_cast<size_t>(i)] = { vx, vy };
+            const float sx = sd::ui::snapEven(x1);
+            const float sy = sd::ui::snapEven(y1);
+            cornerDecorPath.startNewSubPath(sx, sy);
+            cornerDecorPath.lineTo(sx + dx, sy + dy);
+            cornerVias[static_cast<size_t>(i)] = viaAtStart ? juce::Point<float>(sx, sy)
+                                                            : juce::Point<float>(sx + dx, sy + dy);
         };
-        addCorner(0, 2.0f * vs, 6.0f * vs, 6.0f * vs, 2.0f * vs, 2.0f * vs, 6.0f * vs);                       // top-left
-        addCorner(1, W - 6.0f * vs, 2.0f * vs, W - 2.0f * vs, 6.0f * vs, W - 2.0f * vs, 6.0f * vs);          // top-right
-        addCorner(2, 2.0f * vs, H - 6.0f * vs, 6.0f * vs, H - 2.0f * vs, 6.0f * vs, H - 2.0f * vs);          // bottom-left
-        addCorner(3, W - 6.0f * vs, H - 6.0f * vs, W - 2.0f * vs, H - 2.0f * vs, W - 6.0f * vs, H - 6.0f * vs); // bottom-right
+        const float tick = 4.0f * vs;
+        addCorner(0, 2.0f * vs, 6.0f * vs, tick, -tick, true);        // top-left
+        addCorner(1, W - 6.0f * vs, 2.0f * vs, tick, tick, false);    // top-right
+        addCorner(2, 2.0f * vs, H - 6.0f * vs, tick, tick, false);    // bottom-left
+        addCorner(3, W - 6.0f * vs, H - 6.0f * vs, tick, tick, true); // bottom-right
     }
 
     void rebuildShapePath()
@@ -376,14 +433,17 @@ private:
 
         const auto bounds = getLocalBounds().toFloat();
         const float guideWidth = juce::jmin(bounds.getWidth() * 0.30f, bounds.getHeight() * 0.92f);
+        // Same uniform scale as the decor paths, so the plot trims
+        // grow with the scaled badge and width bar.
+        const float ds = juce::jmin(bounds.getWidth() / 556.0f, bounds.getHeight() / 152.0f);
         const auto area = bounds.withWidth(guideWidth).withX(bounds.getRight() - guideWidth)
-                                .reduced(8.0f, 24.0f)
-                                .withTrimmedTop(2.0f)
+                                .reduced(8.0f * ds, 24.0f * ds)
+                                .withTrimmedTop(2.0f * ds)
                                 // v1.5.0: 16 px (was 6 px) between the graph
                                 // area and the L/R bar, so the vertical
                                 // axis bottom no longer crowds the bar
-                                .withTrimmedBottom(16.0f)
-                                .withTrimmedRight(16.0f);
+                                .withTrimmedBottom(16.0f * ds)
+                                .withTrimmedRight(16.0f * ds);
 
         if (area.getWidth() <= 4.0f || area.getHeight() <= 4.0f)
             return;
@@ -409,7 +469,7 @@ private:
         if (cachedGateActive)
         {
             const float holdFrac = juce::jlimit(0.02f, 0.85f, cachedHoldMs / totalMs);
-            const float holdEndX = juce::jmin(area.getRight() - 4.0f, startX + holdFrac * w);
+            const float holdEndX = juce::jmin(area.getRight() - 4.0f * ds, startX + holdFrac * w);
             const float decayRatio = juce::jlimit(0.04f, 0.65f, cachedHoldMs / juce::jmax(50.0f, decayMs));
             const float holdEndY = topY + (botY - topY) * decayRatio;
 

@@ -128,8 +128,7 @@ private:
 
     void setupKnob(LabeledKnob& knob, const juce::String& paramId, const juce::String& name,
                    std::function<juce::String(double)> textFormatter = nullptr,
-                   std::function<double(const juce::String&)> textParser = nullptr,
-                   int textBoxWidth = 78);
+                   std::function<double(const juce::String&)> textParser = nullptr);
     void updateSidebarReadouts();
     void updateVisualizerShape();
     void applyTheme();
@@ -210,15 +209,16 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bpmHostAttachment;
 
     // Cached decor paths (rebuilt in resized() only, never in paint()),
-    // grouped by stroke width / colour layer:
-    //  - main frame: 2.0 px textInverted (Zone A/B outer FDN loop)
-    //  - aux frame: 1.0 px subDecor (parallel inner frames, gusset
-    //    inner triangles, partial inner frame)
-    //  - taps: 1.5 px textInverted branch lines, vias filled
-    //  - gussets: 1.0 px textInverted outer triangles
+    // grouped by stroke width / colour layer (widths are the
+    // sd::ui::kLineMain / kLineMid / kLineSub hierarchy):
+    //  - main frame: main-width textInverted (Zone A/B outer FDN loop)
+    //  - aux frame: auxiliary-width subDecor (parallel inner frames,
+    //    gusset inner triangles, partial inner frame)
+    //  - taps: mid-width textInverted branch lines, vias filled
+    //  - gussets: auxiliary-width textInverted outer triangles
     //  - rosette cells: headerBandBg / textInverted fills with
     //    textInverted / mainAccent outlines (light cells double-framed)
-    //  - main area Zone C gutter wiring: 1.0 px borderLine
+    //  - main area Zone C gutter wiring: auxiliary-width borderLine
     juce::Path decorMainFramePath;
     juce::Path decorAuxFramePath;
     juce::Path decorTapPath;
@@ -230,11 +230,11 @@ private:
     juce::Path decorLightCellOutlinePath;
     juce::Path decorLightCellInnerPath;
     juce::Path mainDecorStrokePath;
-    // Stepped fade vias in the sidebar loop (centres cached here,
-    // alpha steps applied in paint()).
+    // Stepped fade vias in the sidebar loop (first centre cached
+    // here in device coordinates; spacing is in base pixels and
+    // sd::ui::drawFadeVias applies the scale and alpha steps).
     juce::Point<float> decorFadeViaFirst;
     float decorFadeViaSpacing = 11.0f;
-    float decorFadeViaRadius = 3.25f;
 
     // Cached state for sidebar redraw optimization
     int lastGateState = -1;
