@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "Sanitize.h"
+
 // v1.3.1: the per-sample DSP functions must actually inline. GCC declined
 // to inline GateDucker::processSample once the fast path made it larger,
 // which cost ~30% on the ducking path (measured with the v1.3.1
@@ -93,6 +95,20 @@ struct BiquadFilter
         const float y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
+        // Self-recovery: a non-finite input or an overflowed state
+        // (extreme finite input) would otherwise keep z1/z2 at NaN
+        // forever. Reset the state and emit silence for this sample;
+        // the next finite sample starts from a clean filter. The
+        // single sum check catches any non-finite term (Inf + -Inf
+        // is NaN, NaN propagates); a false positive would need all
+        // three terms finite yet summing past FLT_MAX, which the
+        // input clamp (kMaxSafeSample) rules out.
+        if (!std::isfinite(y + z1 + z2))
+        {
+            z1 = 0.0f;
+            z2 = 0.0f;
+            return 0.0f;
+        }
         return y;
     }
 
@@ -128,6 +144,11 @@ struct OnePoleAllpass
     {
         const float y = coeff * x + state;
         state = x - coeff * y;
+        if (!std::isfinite(y + state))
+        {
+            state = 0.0f;
+            return 0.0f;
+        }
         return y;
     }
 
@@ -146,6 +167,8 @@ struct OnePoleLPF
     SDVERB_FORCE_INLINE float process(float x, float alpha) noexcept
     {
         state = (1.0f - alpha) * x + alpha * state;
+        if (!std::isfinite(state))
+            state = 0.0f;
         return state;
     }
 
@@ -174,6 +197,11 @@ public:
 
     SDVERB_FORCE_INLINE void push(float sample) noexcept
     {
+        // No sanitize here on purpose: the cores guard their read
+        // paths and reset poisoned lines, which also covers
+        // non-finite values arising from overflow inside the
+        // feedback sums. A push-side guard alone would leave a
+        // poisoned filter state producing NaN forever.
         buffer[static_cast<size_t>(writeIndex)] = sample;
         if (++writeIndex >= static_cast<int>(buffer.size()))
             writeIndex = 0;
@@ -182,6 +210,10 @@ public:
     SDVERB_FORCE_INLINE float readLinear(float delaySamples) const noexcept
     {
         const int size = static_cast<int>(buffer.size());
+        // A non-finite delay would make the int cast below
+        // undefined; an unallocated line reads as silence.
+        if (size < 4 || !std::isfinite(delaySamples))
+            return 0.0f;
         const float clampedDelay = std::clamp(delaySamples, 1.0f, static_cast<float>(size - 2));
         const int dInt = static_cast<int>(clampedDelay);
         const float frac = clampedDelay - static_cast<float>(dInt);
@@ -199,6 +231,8 @@ public:
     SDVERB_FORCE_INLINE float readInt(int delaySamples) const noexcept
     {
         const int size = static_cast<int>(buffer.size());
+        if (size < 4)
+            return 0.0f;
         const int clampedDelay = std::clamp(delaySamples, 1, size - 2);
         int idx = writeIndex - clampedDelay;
         if (idx < 0) idx += size;
@@ -216,6 +250,7 @@ private:
 // Feedback-loop quantization (~8.6 bit, trunc avoids limit cycles)
 SDVERB_FORCE_INLINE float quantizeLoFi(float x) noexcept
 {
+    x = sanitizeSample(x);
     if (std::abs(x) < 1.0e-4f)
         return 0.0f;
     constexpr float levels = 384.0f;
@@ -238,6 +273,8 @@ SDVERB_FORCE_INLINE float dampingAlphaFor(float dampingPercent, double sampleRat
 // ~1e-6 (far below audibility) while removing the trig calls.
 SDVERB_FORCE_INLINE float sinLfo(float phase) noexcept
 {
+    if (!std::isfinite(phase))
+        return 0.0f;
     static const std::array<float, 2048> table = [] {
         std::array<float, 2048> t {};
         constexpr double twoPi = 2.0 * 3.14159265358979323846;
@@ -309,8 +346,8 @@ struct ConvWetPost
             dR = lofiHoldR;
         }
 
-        outL = dL;
-        outR = dR;
+        outL = sanitizeFinite(dL);
+        outR = sanitizeFinite(dR);
     }
 
 private:
@@ -356,6 +393,9 @@ struct WetEq
 
     void update(float hpfHz, float lpfHz, float midDb) noexcept
     {
+        hpfHz = finiteOr(hpfHz, 20.0f);
+        lpfHz = finiteOr(lpfHz, 20000.0f);
+        midDb = finiteOr(midDb, 0.0f);
         if (std::abs(hpfHz - lastHpfHz) > 0.01f)
         {
             lastHpfHz = hpfHz;
@@ -389,8 +429,8 @@ struct WetEq
     {
         if (bypass)
         {
-            outL = inL;
-            outR = inR;
+            outL = sanitizeFinite(inL);
+            outR = sanitizeFinite(inR);
             return;
         }
         outL = midL.process(lpfL.process(hpfL.process(inL)));
@@ -434,7 +474,7 @@ struct EarlyReflections
                                      float balancePercent, float sizeFactor,
                                      float& outL, float& outR) noexcept
     {
-        const float amt = std::clamp(amountPercent * 0.01f, 0.0f, 1.0f);
+        const float amt = std::clamp(finiteOr(amountPercent, 0.0f) * 0.01f, 0.0f, 1.0f);
         if (amt <= 0.0f)
         {
             // v1.3.1: at 0% the taps are not fed at all, so the two delay
@@ -446,9 +486,12 @@ struct EarlyReflections
             outR = 0.0f;
             return;
         }
-        tapL.push(inL);
-        tapR.push(inR);
-        const float size = std::clamp(sizeFactor, 0.5f, 2.0f);
+        // The taps are fed the raw dry signal, which can be an
+        // extreme finite value; clamp before it enters the lines
+        // so the tap sum cannot overflow to Inf.
+        tapL.push(sanitizeSample(inL));
+        tapR.push(sanitizeSample(inR));
+        const float size = std::clamp(finiteOr(sizeFactor, 1.0f), 0.5f, 2.0f);
         float sumL = 0.0f, sumR = 0.0f;
         for (int i = 0; i < 4; ++i)
         {
@@ -458,7 +501,7 @@ struct EarlyReflections
         }
         // Overall 0.5 keeps the summed taps below the direct wet level;
         // balance/50 is 1.0 at the 50% default, so the sound is unchanged.
-        const float bal = std::clamp(balancePercent * 0.01f, 0.0f, 1.0f) * 2.0f;
+        const float bal = std::clamp(finiteOr(balancePercent, 50.0f) * 0.01f, 0.0f, 1.0f) * 2.0f;
         outL = 0.5f * amt * bal * sumL;
         outR = 0.5f * amt * bal * sumR;
     }
@@ -489,12 +532,12 @@ struct WetDelayLR
     SDVERB_FORCE_INLINE void process(float inL, float inR, float delayMs, float& outL, float& outR) noexcept
     {
         outL = inL;
-        const float delaySamples = std::clamp(delayMs, 0.0f, 40.0f) * 0.001f * static_cast<float>(sampleRate);
+        const float delaySamples = std::clamp(finiteOr(delayMs, 0.0f), 0.0f, 40.0f) * 0.001f * static_cast<float>(sampleRate);
         if (delaySamples >= 1.0f)
             outR = delayR.readLinear(delaySamples);
         else
             outR = inR;
-        delayR.push(inR);
+        delayR.push(sanitizeSample(inR));
     }
 
 private:
@@ -735,6 +778,7 @@ public:
         bandActive = false;
 
         lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
+        feedbackGainPowCount = 0;
 
         reset();
         updateFilters(120.0f, 12000.0f);
@@ -819,6 +863,15 @@ public:
         return fdnFastPathSkips + metalFastPathSkips + springFastPathSkips;
     }
 
+    // How many std::pow calls computeFeedbackGain has made. Used
+    // by the pow-reduction regression test to prove the gain
+    // recompute stays within its per-sample budget while Size /
+    // Decay are smoothing.
+    uint64_t getFeedbackGainPowCount() const noexcept
+    {
+        return feedbackGainPowCount;
+    }
+
     // v1.3.1 denormal cleanup: zero every delay line and filter state in
     // all cores. Called once when a core's tail-silence fast path first
     // engages (its contents are below -100 dBFS, so zeroing them is
@@ -867,6 +920,8 @@ public:
 
     void updateFilters(float hpfHz, float lpfHz) noexcept
     {
+        hpfHz = finiteOr(hpfHz, 120.0f);
+        lpfHz = finiteOr(lpfHz, 12000.0f);
         if (std::abs(hpfHz - lastHpfHz) > 0.01f)
         {
             lastHpfHz = hpfHz;
@@ -883,6 +938,7 @@ public:
 
     SDVERB_FORCE_INLINE float getDampingAlpha(float dampingPercent) noexcept
     {
+        dampingPercent = finiteOr(dampingPercent, 0.0f);
         if (std::abs(dampingPercent - lastDampingPercent) > 1.0e-4f)
         {
             lastDampingPercent = dampingPercent;
@@ -899,8 +955,16 @@ public:
     SDVERB_FORCE_INLINE void processInputStage(float inL, float inR, float preDelayMs,
                                   float& outL, float& outR) noexcept
     {
+        // Non-finite input becomes silence and extreme finite
+        // input is clamped before it can overflow the pre-delay
+        // line or the input biquads (see Sanitize.h). The cores
+        // additionally guard their read paths, so a non-finite
+        // value arising internally also self-recovers.
+        inL = sanitizeSample(inL);
+        inR = sanitizeSample(inR);
+
         // 1. Pre-Delay (read-before-write with continuous linear interpolation down to 0 ms)
-        const float clampedPreDelayMs = std::clamp(preDelayMs, 0.0f, kMaxPreDelayMs);
+        const float clampedPreDelayMs = std::clamp(finiteOr(preDelayMs, 0.0f), 0.0f, kMaxPreDelayMs);
         const float preDelaySamples = std::max(0.0f, clampedPreDelayMs * 0.001f * static_cast<float>(sampleRate));
         float pdL = inL;
         float pdR = inR;
@@ -916,12 +980,26 @@ public:
             pdL = inL + preDelaySamples * (prev1L - inL);
             pdR = inR + preDelaySamples * (prev1R - inR);
         }
+        if (!std::isfinite(pdL + pdR))
+        {
+            if (!std::isfinite(pdL))
+            {
+                preDelayL.reset();
+                pdL = 0.0f;
+            }
+            if (!std::isfinite(pdR))
+            {
+                preDelayR.reset();
+                pdR = 0.0f;
+            }
+        }
         preDelayL.push(inL);
         preDelayR.push(inR);
 
-        // 2. Input HPF -> LPF
-        outL = lpfL.process(hpfL.process(pdL));
-        outR = lpfR.process(hpfR.process(pdR));
+        // 2. Input HPF -> LPF (the biquads reset their own state
+        // and emit silence if a state ever becomes non-finite)
+        outL = sanitizeFinite(lpfL.process(hpfL.process(pdL)));
+        outR = sanitizeFinite(lpfR.process(hpfR.process(pdR)));
     }
 
     /**
@@ -951,13 +1029,17 @@ public:
                               float decayMidMult = 1.0f,
                               float decayHighMult = 1.0f) noexcept
     {
+        shimRatio = finiteOr(shimRatio, 2.0f);
+
         float filtL = 0.0f, filtR = 0.0f;
         processInputStage(inL, inR, preDelayMs, filtL, filtR);
 
         // 3. Common damping coefficient & size/decay parameters
+        // (finiteOr first: std::clamp propagates NaN, which would
+        // otherwise reach the delay-length casts)
         const float dampAlpha = getDampingAlpha(dampingPercent);
-        const float sizeFactor = std::clamp(sizePercent * 0.01f, 0.10f, 1.00f);
-        const float safeDecay = std::max(0.05f, decaySec);
+        const float sizeFactor = std::clamp(finiteOr(sizePercent, 35.0f) * 0.01f, 0.10f, 1.00f);
+        const float safeDecay = std::max(0.05f, finiteOr(decaySec, 0.8f));
         const float srRatio = static_cast<float>(sampleRate / kBaseSampleRate);
 
         switch (currentAlgo)
@@ -975,14 +1057,14 @@ public:
             case Algorithm::Mod:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled,
-                           std::clamp(modDepthPercent * 0.01f, 0.0f, 1.0f) * kModMaxDepthSamples,
+                           std::clamp(finiteOr(modDepthPercent, 0.0f) * 0.01f, 0.0f, 1.0f) * kModMaxDepthSamples,
                            0.0f, 2.0f, outL, outR,
                            modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
             case Algorithm::Shimmer:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f,
-                           std::clamp(shimAmountPercent * 0.01f, 0.0f, 1.0f) * kShimMaxFeedbackGain,
+                           std::clamp(finiteOr(shimAmountPercent, 0.0f) * 0.01f, 0.0f, 1.0f) * kShimMaxFeedbackGain,
                            shimRatio, outL, outR,
                            modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
                 break;
@@ -1008,13 +1090,42 @@ public:
                 outR = 0.0f;
                 break;
         }
+
+        // Last line of defence: the cores guard their read paths
+        // per line, so this should never trigger. If a non-finite
+        // value ever reaches the output, reset the whole engine
+        // (input stage included) and emit silence for this sample
+        // instead of staying poisoned.
+        if (!std::isfinite(outL + outR))
+        {
+            reset();
+            outL = 0.0f;
+            outR = 0.0f;
+        }
     }
 
 private:
     SDVERB_FORCE_INLINE float computeFeedbackGain(float delaySamples, float decaySec) const noexcept
     {
+        ++feedbackGainPowCount;
         const float tau = delaySamples / static_cast<float>(sampleRate);
         return std::pow(10.0f, -3.0f * tau / decaySec);
+    }
+
+    // Per-band feedback-gain ratio to the nominal gain. At a
+    // multiplier of exactly 1.0 the band gain equals the nominal
+    // gain (same pow arguments), so the ratio is exactly 1 and
+    // the pow is skipped; the clamp to kBandMaxLoopGain still
+    // applies, exactly as in the direct computation.
+    SDVERB_FORCE_INLINE float bandGainRatio(float len, float decaySec, float mult,
+                                            float nominalGain, float clampRatio) const noexcept
+    {
+        // Exact-unity test without == (mult is finiteOr-guarded
+        // by the caller, so <= && >= is an exact equality test)
+        const float ratio = (mult <= 1.0f && mult >= 1.0f)
+            ? 1.0f
+            : computeFeedbackGain(len, decaySec * mult) / nominalGain;
+        return std::min(ratio, clampRatio);
     }
 
     // 8-point Fast Walsh-Hadamard Transform, in place (shared by the
@@ -1107,11 +1218,11 @@ private:
             return;
         }
 
-        const float safeModRateHz = std::clamp(modRateHz, 0.05f, 10.0f);
-        const float safeDiffusion = std::clamp(diffusionPercent * 0.01f, 0.0f, 1.0f);
-        const float safeLowMult  = std::clamp(decayLowMult, 0.25f, 4.0f);
-        const float safeMidMult  = std::clamp(decayMidMult, 0.25f, 4.0f);
-        const float safeHighMult = std::clamp(decayHighMult, 0.25f, 4.0f);
+        const float safeModRateHz = std::clamp(finiteOr(modRateHz, kModRateHz), 0.05f, 10.0f);
+        const float safeDiffusion = std::clamp(finiteOr(diffusionPercent, 100.0f) * 0.01f, 0.0f, 1.0f);
+        const float safeLowMult  = std::clamp(finiteOr(decayLowMult, 1.0f), 0.25f, 4.0f);
+        const float safeMidMult  = std::clamp(finiteOr(decayMidMult, 1.0f), 0.25f, 4.0f);
+        const float safeHighMult = std::clamp(finiteOr(decayHighMult, 1.0f), 0.25f, 4.0f);
         const bool wantBandActive = (std::abs(safeLowMult - 1.0f) > 1.0e-4f
                                      || std::abs(safeMidMult - 1.0f) > 1.0e-4f
                                      || std::abs(safeHighMult - 1.0f) > 1.0e-4f);
@@ -1152,10 +1263,25 @@ private:
                 // into decaySec * mult for that band; it is clamped so
                 // the effective loop gain (g * ratio) never exceeds
                 // kBandMaxLoopGain. At mult 1.0 the ratio is exactly 1.
-                const float clampRatio = kBandMaxLoopGain / std::max(g, 1.0e-6f);
-                cachedBandSLow[static_cast<size_t>(i)]  = std::min(computeFeedbackGain(len, decaySec * safeLowMult) / g, clampRatio);
-                cachedBandSMid[static_cast<size_t>(i)]  = std::min(computeFeedbackGain(len, decaySec * safeMidMult) / g, clampRatio);
-                cachedBandSHigh[static_cast<size_t>(i)] = std::min(computeFeedbackGain(len, decaySec * safeHighMult) / g, clampRatio);
+                // While the band path is off (the default) the ratios
+                // are never read, so their 24 pows per recompute are
+                // skipped entirely: a Size/Decay smoothing sweep then
+                // costs 8 pows per sample instead of 32, with
+                // bit-identical output. With the band path on, bands
+                // at mult 1.0 still skip their pow (see bandGainRatio).
+                if (bandActive)
+                {
+                    const float clampRatio = kBandMaxLoopGain / std::max(g, 1.0e-6f);
+                    cachedBandSLow[static_cast<size_t>(i)]  = bandGainRatio(len, decaySec, safeLowMult, g, clampRatio);
+                    cachedBandSMid[static_cast<size_t>(i)]  = bandGainRatio(len, decaySec, safeMidMult, g, clampRatio);
+                    cachedBandSHigh[static_cast<size_t>(i)] = bandGainRatio(len, decaySec, safeHighMult, g, clampRatio);
+                }
+                else
+                {
+                    cachedBandSLow[static_cast<size_t>(i)]  = 1.0f;
+                    cachedBandSMid[static_cast<size_t>(i)]  = 1.0f;
+                    cachedBandSHigh[static_cast<size_t>(i)] = 1.0f;
+                }
             }
             // Longest line (plus guard) for the v1.3.1 fast path: the
             // silent run must outlast it before the core may be skipped.
@@ -1183,6 +1309,21 @@ private:
             if (modDepthSamples > 0.0f)
                 readPos += modDepthSamples * sinLfo(modPhase[static_cast<size_t>(i)]);
             const float raw = fdnDelays[static_cast<size_t>(i)].readLinear(readPos);
+            // Read-side self-recovery: guarding only the push side
+            // is not enough, because a poisoned damping state (or
+            // a line poisoned before the guard existed) keeps
+            // producing NaN from finite pushes. A non-finite read
+            // zeroes that line and its damping state; the other
+            // lines keep their tails.
+            if (!std::isfinite(raw))
+            {
+                fdnDelays[static_cast<size_t>(i)].reset();
+                fdnDamp[static_cast<size_t>(i)].reset();
+                dOut[static_cast<size_t>(i)] = 0.0f;
+                continue;
+            }
+            // The one-pole damping resets its own state on a
+            // non-finite result, so dOut is finite here.
             dOut[static_cast<size_t>(i)] = fdnDamp[static_cast<size_t>(i)].process(raw, dampAlpha);
         }
 
@@ -1294,7 +1435,19 @@ private:
                 : 1.0f;
             const float fb = (g * bandMaxRatio < 0.01f) ? 0.0f : g * fbMix;
             const float dIn = inj + fb;
-            fdnDelays[static_cast<size_t>(i)].push(dIn);
+            if (!std::isfinite(dIn))
+            {
+                // A non-finite feedback sum (e.g. overflow in the
+                // band-weighted mix) resets this line instead of
+                // entering it.
+                fdnDelays[static_cast<size_t>(i)].reset();
+                fdnDamp[static_cast<size_t>(i)].reset();
+                fdnDelays[static_cast<size_t>(i)].push(0.0f);
+            }
+            else
+            {
+                fdnDelays[static_cast<size_t>(i)].push(dIn);
+            }
         }
 
         // L = 0.5 * sum(even), R = 0.5 * sum(odd)
@@ -1326,6 +1479,8 @@ private:
             // raised-cosine weights use the sine table instead of std::cos.
             if (safeShimGain >= 0.001f)
             {
+                if (!std::isfinite(shimPhase))
+                    shimPhase = 0.0f;
                 const float phase = shimPhase;
                 const float phaseB = phase + 0.5f;
                 const float fracB = phaseB - std::floor(phaseB);
@@ -1338,6 +1493,13 @@ private:
                 const float shiftedR = wA * shimDelayR.readLinear(dA) + wB * shimDelayR.readLinear(dB);
                 shimFbL = safeShimGain * shiftedL;
                 shimFbR = safeShimGain * shiftedR;
+                if (!std::isfinite(shimFbL) || !std::isfinite(shimFbR))
+                {
+                    shimDelayL.reset();
+                    shimDelayR.reset();
+                    shimFbL = 0.0f;
+                    shimFbR = 0.0f;
+                }
 
                 shimPhase += (shimRatio - 1.0f) / shimLen;
                 if (shimPhase >= 1.0f)
@@ -1384,6 +1546,14 @@ private:
         {
             lastMetalSizeFactor = sizeFactor;
             lastMetalDecaySec = decaySec;
+            // The right combs are longer than the left by a fixed
+            // time (23 samples at 44.1 kHz), so gR = gL * c with a
+            // single shared c: 8 pows per recompute become 5. The
+            // result differs from the direct pow by at most a few
+            // float ulps (lenR is formed by addition), far below
+            // audibility; the fingerprint test bounds the change.
+            const float offsetGain = computeFeedbackGain(
+                static_cast<float>(kMetalRightOffsetSamples) * srRatio, decaySec);
             for (int i = 0; i < 4; ++i)
             {
                 const float baseL = static_cast<float>(kMetalCombBaseDelays[static_cast<size_t>(i)]);
@@ -1395,7 +1565,9 @@ private:
                 cachedMetalCombLenL[static_cast<size_t>(i)] = lenL;
                 cachedMetalCombLenR[static_cast<size_t>(i)] = lenR;
                 cachedMetalCombGL[static_cast<size_t>(i)] = computeFeedbackGain(lenL, decaySec);
-                cachedMetalCombGR[static_cast<size_t>(i)] = computeFeedbackGain(lenR, decaySec);
+                cachedMetalCombGR[static_cast<size_t>(i)] = (lenL > 1.0f)
+                    ? cachedMetalCombGL[static_cast<size_t>(i)] * offsetGain
+                    : computeFeedbackGain(lenR, decaySec);
             }
             for (int i = 0; i < 2; ++i)
             {
@@ -1425,6 +1597,24 @@ private:
 
             float cOutL = metalCombL[static_cast<size_t>(i)].readLinear(lenL);
             float cOutR = metalCombR[static_cast<size_t>(i)].readLinear(lenR);
+            // Read-side self-recovery (see processFdn). One combined
+            // check on the hot path; the per-channel reset runs
+            // only when a non-finite value actually appears.
+            if (!std::isfinite(cOutL + cOutR))
+            {
+                if (!std::isfinite(cOutL))
+                {
+                    metalCombL[static_cast<size_t>(i)].reset();
+                    metalDampL[static_cast<size_t>(i)].reset();
+                    cOutL = 0.0f;
+                }
+                if (!std::isfinite(cOutR))
+                {
+                    metalCombR[static_cast<size_t>(i)].reset();
+                    metalDampR[static_cast<size_t>(i)].reset();
+                    cOutR = 0.0f;
+                }
+            }
 
             float dampL = metalDampL[static_cast<size_t>(i)].process(cOutL, dampAlpha);
             float dampR = metalDampR[static_cast<size_t>(i)].process(cOutR, dampAlpha);
@@ -1448,6 +1638,9 @@ private:
                 ? 0.0f : cachedMetalCombGL[static_cast<size_t>(i)] * dampL;
             const float fbR = (cachedMetalCombGR[static_cast<size_t>(i)] < 0.01f)
                 ? 0.0f : cachedMetalCombGR[static_cast<size_t>(i)] * dampR;
+            // inL/inR are the clamped input-stage outputs and the
+            // damped feedback is finite, so dIn cannot overflow;
+            // the read-side guard above covers any residual case.
             metalCombL[static_cast<size_t>(i)].push(inL + fbL);
             metalCombR[static_cast<size_t>(i)].push(inR + fbR);
 
@@ -1467,6 +1660,9 @@ private:
             const float lenL = cachedMetalApLenL[static_cast<size_t>(i)];
             const float lenR = cachedMetalApLenR[static_cast<size_t>(i)];
 
+            // One combined check per section: a non-finite bufOut
+            // makes its sig non-finite, and the reset below also
+            // clears the v just pushed.
             const float bufOutL = metalAllpassL[static_cast<size_t>(i)].readLinear(lenL);
             const float vL = sigL + kAllpassGain * bufOutL;
             metalAllpassL[static_cast<size_t>(i)].push(vL);
@@ -1476,6 +1672,20 @@ private:
             const float vR = sigR + kAllpassGain * bufOutR;
             metalAllpassR[static_cast<size_t>(i)].push(vR);
             sigR = bufOutR - kAllpassGain * vR;
+
+            if (!std::isfinite(sigL + sigR))
+            {
+                if (!std::isfinite(sigL))
+                {
+                    metalAllpassL[static_cast<size_t>(i)].reset();
+                    sigL = 0.0f;
+                }
+                if (!std::isfinite(sigR))
+                {
+                    metalAllpassR[static_cast<size_t>(i)].reset();
+                    sigR = 0.0f;
+                }
+            }
         }
 
         outL = sigL;
@@ -1527,6 +1737,10 @@ private:
         {
             lastSpringSizeFactor = sizeFactor;
             lastSpringDecaySec = decaySec;
+            // gR = gL * c with one shared c, as in processMetal:
+            // 8 pows per recompute become 5.
+            const float offsetGain = computeFeedbackGain(
+                static_cast<float>(kSpringRightOffsetSamples) * srRatio, decaySec);
             for (int i = 0; i < 4; ++i)
             {
                 const float baseL = static_cast<float>(kSpringCombBaseDelays[static_cast<size_t>(i)]);
@@ -1536,7 +1750,9 @@ private:
                 cachedSpringCombLenL[static_cast<size_t>(i)] = lenL;
                 cachedSpringCombLenR[static_cast<size_t>(i)] = lenR;
                 cachedSpringCombGL[static_cast<size_t>(i)] = computeFeedbackGain(lenL, decaySec);
-                cachedSpringCombGR[static_cast<size_t>(i)] = computeFeedbackGain(lenR, decaySec);
+                cachedSpringCombGR[static_cast<size_t>(i)] = (lenL > 1.0f)
+                    ? cachedSpringCombGL[static_cast<size_t>(i)] * offsetGain
+                    : computeFeedbackGain(lenR, decaySec);
             }
             for (int i = 0; i < 4; ++i)
             {
@@ -1575,6 +1791,24 @@ private:
 
             float cOutL = springCombL[static_cast<size_t>(i)].readLinear(lenL);
             float cOutR = springCombR[static_cast<size_t>(i)].readLinear(lenR);
+            // Read-side self-recovery (see processFdn). One combined
+            // check on the hot path; the per-channel reset runs
+            // only when a non-finite value actually appears.
+            if (!std::isfinite(cOutL + cOutR))
+            {
+                if (!std::isfinite(cOutL))
+                {
+                    springCombL[static_cast<size_t>(i)].reset();
+                    springDampL[static_cast<size_t>(i)].reset();
+                    cOutL = 0.0f;
+                }
+                if (!std::isfinite(cOutR))
+                {
+                    springCombR[static_cast<size_t>(i)].reset();
+                    springDampR[static_cast<size_t>(i)].reset();
+                    cOutR = 0.0f;
+                }
+            }
 
             float dampL = springDampL[static_cast<size_t>(i)].process(cOutL, dampAlpha);
             float dampR = springDampR[static_cast<size_t>(i)].process(cOutR, dampAlpha);
@@ -1598,6 +1832,9 @@ private:
                 ? 0.0f : cachedSpringCombGL[static_cast<size_t>(i)] * dampL;
             const float fbR = (cachedSpringCombGR[static_cast<size_t>(i)] < 0.01f)
                 ? 0.0f : cachedSpringCombGR[static_cast<size_t>(i)] * dampR;
+            // inL/inR are the clamped input-stage outputs and the
+            // damped feedback is finite, so dIn cannot overflow;
+            // the read-side guard above covers any residual case.
             springCombL[static_cast<size_t>(i)].push(inL + fbL);
             springCombR[static_cast<size_t>(i)].push(inR + fbR);
 
@@ -1619,6 +1856,7 @@ private:
             const float lenL = cachedSpringApLenL[static_cast<size_t>(i)] + mod;
             const float lenR = cachedSpringApLenR[static_cast<size_t>(i)] + mod;
 
+            // One combined check per section (see processMetal)
             const float bufOutL = springAllpassL[static_cast<size_t>(i)].readLinear(lenL);
             const float vL = sigL + kAllpassGain * bufOutL;
             springAllpassL[static_cast<size_t>(i)].push(vL);
@@ -1628,6 +1866,20 @@ private:
             const float vR = sigR + kAllpassGain * bufOutR;
             springAllpassR[static_cast<size_t>(i)].push(vR);
             sigR = bufOutR - kAllpassGain * vR;
+
+            if (!std::isfinite(sigL + sigR))
+            {
+                if (!std::isfinite(sigL))
+                {
+                    springAllpassL[static_cast<size_t>(i)].reset();
+                    sigL = 0.0f;
+                }
+                if (!std::isfinite(sigR))
+                {
+                    springAllpassR[static_cast<size_t>(i)].reset();
+                    sigR = 0.0f;
+                }
+            }
         }
 
         outL = sigL;
@@ -1673,6 +1925,9 @@ private:
     uint64_t fdnFastPathSkips = 0;
     uint64_t metalFastPathSkips = 0;
     uint64_t springFastPathSkips = 0;
+    // computeFeedbackGain pow counter (mutable: the gain helpers
+    // are const; the audio thread is the only writer)
+    mutable uint64_t feedbackGainPowCount = 0;
 
     // FDN state & coefficient cache (shared by DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM)
     std::array<DelayLine, 8> fdnDelays;

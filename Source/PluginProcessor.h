@@ -70,6 +70,14 @@ public:
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    // Host bypass: dry pass-through at 0 latency (the plugin
+    // reports 0 latency in normal processing too). JUCE's default
+    // bypass clears output channels that have no matching input
+    // channel, which silences the right channel for mono input;
+    // this override duplicates mono input to both outputs. The
+    // DSP state is reset once when bypass starts (see the .cpp),
+    // so unbypassing never resumes a stale tail.
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -177,6 +185,12 @@ private:
     // so the sample order and the limiter state evolution are exactly
     // as if it ran per sample inside the loop.
     void applyOutputStage(float* outL, float* outR, int numSamples, bool outLimitOn);
+
+    // Resets every piece of DSP state (reverb core, convolution,
+    // gate/ducker, wet path, limiter, tail modes, freeze). Called
+    // once on the transition into host bypass; plain member
+    // writes and buffer fills only, so it is audio-thread safe.
+    void resetDspState();
 
     // Timer: rebuilds the convolution IR when a relevant parameter changed
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source).
@@ -329,6 +343,12 @@ private:
     // is skipped until Freeze is switched off (or the algorithm changes).
     bool freezeExhausted = false;
     int freezeSilentCounter = 0;
+
+    // Host-bypass transition tracking: true between the first
+    // processBlockBypassed() call and the next processBlock()
+    // call. The DSP state reset runs once, on entry, not per
+    // bypassed block.
+    bool wasBypassed = false;
 
     // Downsampling & GUI state communication
     sdverb::ScopeFifo scopeFifo;

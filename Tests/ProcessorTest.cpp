@@ -2055,6 +2055,433 @@ void testV150Cpu()
     std::cout << "  [OK] v1.5.0 CPU overhead of the new features is small, silence fast path intact\n";
 }
 
+// Host bypass (processBlockBypassed): dry pass-through at 0
+// latency, mono input duplicated to both outputs (JUCE's default
+// bypass silences the right channel for mono input), and the DSP
+// state is reset on bypass entry so unbypassing does not resume
+// a stale tail.
+void testHostBypass()
+{
+    juce::MidiBuffer midi;
+
+    // Stereo pass-through is bit-exact and latency stays 0
+    {
+        SDVerbAudioProcessor proc;
+        proc.prepareToPlay(kSampleRate, 512);
+        CHECK(proc.getLatencySamples() == 0);
+        juce::AudioBuffer<float> buf(2, 512);
+        for (int n = 0; n < 512; ++n)
+        {
+            buf.setSample(0, n, 0.3f * std::sin(6.283185307179586f * 440.0f * n / 44100.0f));
+            buf.setSample(1, n, 0.2f * std::cos(6.283185307179586f * 330.0f * n / 44100.0f));
+        }
+        juce::AudioBuffer<float> expected;
+        expected.makeCopyOf(buf);
+        proc.processBlockBypassed(buf, midi);
+        float maxDiff = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 512; ++n)
+                maxDiff = std::max(maxDiff, std::abs(buf.getSample(ch, n) - expected.getSample(ch, n)));
+        CHECK(maxDiff < 1.0e-12f); // bit-exact pass-through
+    }
+
+    // Mono input: the right output must carry the dry signal too
+    {
+        SDVerbAudioProcessor proc;
+        proc.setPlayConfigDetails(1, 2, kSampleRate, 512);
+        proc.prepareToPlay(kSampleRate, 512);
+        CHECK(proc.getTotalNumInputChannels() == 1);
+        CHECK(proc.getTotalNumOutputChannels() == 2);
+        juce::AudioBuffer<float> buf(2, 512);
+        for (int n = 0; n < 512; ++n)
+        {
+            buf.setSample(0, n, 0.4f * std::sin(6.283185307179586f * 220.0f * n / 44100.0f));
+            buf.setSample(1, n, 0.777f); // garbage: must be overwritten
+        }
+        proc.processBlockBypassed(buf, midi);
+        float maxDiff = 0.0f;
+        for (int n = 0; n < 512; ++n)
+        {
+            CHECK(std::isfinite(buf.getSample(1, n)));
+            maxDiff = std::max(maxDiff, std::abs(buf.getSample(1, n) - buf.getSample(0, n)));
+        }
+        CHECK(maxDiff < 1.0e-12f); // right output is an exact copy of the mono input
+
+        // Normal processing with mono input also drives both outputs
+        setParam(proc, "mix", 100.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        double energyR = 0.0;
+        for (int s = 0; s < static_cast<int>(kSampleRate); s += 512)
+        {
+            buf.clear();
+            if (s == 0)
+                buf.setSample(0, 0, 1.0f);
+            proc.processBlock(buf, midi);
+            for (int n = 0; n < 512; ++n)
+            {
+                CHECK(std::isfinite(buf.getSample(1, n)));
+                energyR += static_cast<double>(buf.getSample(1, n)) * buf.getSample(1, n);
+            }
+        }
+        CHECK(energyR > 1.0e-6);
+    }
+
+    // State reset on bypass entry: the tail must not resume
+    {
+        auto tailEnergy = [&](bool bypassMid)
+        {
+            SDVerbAudioProcessor proc;
+            setParam(proc, "mix", 100.0f);
+            setParam(proc, "gate_enabled", 0.0f);
+            setParam(proc, "duck_amount", 0.0f);
+            setParam(proc, "decay", 2.0f);
+            setParam(proc, "size", 50.0f);
+            setParam(proc, "damping", 0.0f);
+            setParam(proc, "predelay", 0.0f);
+            proc.prepareToPlay(kSampleRate, 512);
+            juce::AudioBuffer<float> buf(2, 512);
+
+            buf.clear();
+            buf.setSample(0, 0, 1.0f);
+            buf.setSample(1, 0, 1.0f);
+            proc.processBlock(buf, midi);
+            for (int s = 0; s < static_cast<int>(0.25 * kSampleRate); s += 512)
+            {
+                buf.clear();
+                proc.processBlock(buf, midi);
+            }
+            if (bypassMid)
+            {
+                buf.clear();
+                proc.processBlockBypassed(buf, midi);
+                float maxAbs = 0.0f;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int n = 0; n < 512; ++n)
+                        maxAbs = std::max(maxAbs, std::abs(buf.getSample(ch, n)));
+                CHECK(maxAbs < 1.0e-12f);
+            }
+            double energy = 0.0;
+            for (int s = 0; s < static_cast<int>(0.5 * kSampleRate); s += 512)
+            {
+                buf.clear();
+                proc.processBlock(buf, midi);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int n = 0; n < 512; ++n)
+                        energy += static_cast<double>(buf.getSample(ch, n)) * buf.getSample(ch, n);
+            }
+            return energy;
+        };
+        const double withoutBypass = tailEnergy(false);
+        const double withBypass = tailEnergy(true);
+        std::cout << "  bypass tail energy: without=" << withoutBypass << " with=" << withBypass << "\n";
+        CHECK(withoutBypass > 1.0e-4);
+        CHECK(withBypass < 1.0e-9);
+
+        // After unbypass a new impulse produces a tail again
+        SDVerbAudioProcessor proc;
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        setParam(proc, "decay", 1.0f);
+        setParam(proc, "predelay", 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+        juce::AudioBuffer<float> buf(2, 512);
+        buf.clear();
+        proc.processBlockBypassed(buf, midi);
+        double energy = 0.0;
+        for (int s = 0; s < static_cast<int>(kSampleRate); s += 512)
+        {
+            buf.clear();
+            if (s == 0)
+                buf.setSample(0, 0, 1.0f);
+            proc.processBlock(buf, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int n = 0; n < 512; ++n)
+                    energy += static_cast<double>(buf.getSample(ch, n)) * buf.getSample(ch, n);
+        }
+        CHECK(energy > 1.0e-4);
+    }
+
+    std::cout << "  [OK] host bypass: stereo exact, mono duplicated, state reset on entry\n";
+}
+
+// Extreme finite input (3e38 impulse) must not NaN the output:
+// the limiter ceiling holds, and a later sine produces a normal
+// wet signal again (FDN and CONV paths, limiter on and off).
+void testExtremeInputRecovery()
+{
+    juce::MidiBuffer midi;
+    constexpr float kCeiling = 0.978f; // -0.2 dBFS = 0.97724
+
+    auto runCase = [&](float algo, bool limiterOn)
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", algo);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        setParam(proc, "decay", 0.8f);
+        setParam(proc, "predelay", 10.0f);
+        setParam(proc, "out_limit", limiterOn ? 1.0f : 0.0f);
+        proc.prepareToPlay(kSampleRate, 512);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        auto checkFinite = [&]()
+        {
+            for (int ch = 0; ch < 2; ++ch)
+                for (int n = 0; n < 512; ++n)
+                {
+                    const float v = buf.getSample(ch, n);
+                    CHECK(std::isfinite(v));
+                    if (limiterOn)
+                        CHECK(std::abs(v) <= kCeiling);
+                }
+        };
+
+        // 3e38 impulse
+        buf.clear();
+        buf.setSample(0, 0, 3.0e38f);
+        buf.setSample(1, 0, -3.0e38f);
+        proc.processBlock(buf, midi);
+        checkFinite();
+        for (int b = 0; b < 8; ++b)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            checkFinite();
+        }
+
+        // NaN / Inf blocks
+        for (int n = 0; n < 512; ++n)
+        {
+            buf.setSample(0, n, std::nan(""));
+            buf.setSample(1, n, std::numeric_limits<float>::infinity());
+        }
+        proc.processBlock(buf, midi);
+        checkFinite();
+
+        // 3 s of sine: wet energy must be back to normal. The
+        // clamped 1e6 impulse leaves a legitimately loud tail
+        // for the first second (visible with the limiter off),
+        // so only the last 0.5 s is measured.
+        double energy = 0.0;
+        float peak = 0.0f;
+        const int total = static_cast<int>(3.0 * kSampleRate);
+        for (int s = 0; s < total; s += 512)
+        {
+            for (int n = 0; n < 512; ++n)
+            {
+                const float v = 0.5f * std::sin(6.283185307179586f * 440.0f * (s + n) / 44100.0f);
+                buf.setSample(0, n, v);
+                buf.setSample(1, n, v);
+            }
+            proc.processBlock(buf, midi);
+            checkFinite();
+            if (s >= total - static_cast<int>(0.5 * kSampleRate))
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int n = 0; n < 512; ++n)
+                    {
+                        const float v = buf.getSample(ch, n);
+                        energy += static_cast<double>(v) * v;
+                        peak = std::max(peak, std::abs(v));
+                    }
+        }
+        std::cout << "  extreme recovery algo=" << algo << " limiter=" << limiterOn
+                  << ": energy=" << energy << " peak=" << peak << "\n";
+        CHECK(energy > 1.0e-3);
+        CHECK(peak < 20.0f);
+    };
+
+    runCase(0.0f, true);  // DENSE, limiter on
+    runCase(0.0f, false); // DENSE, limiter off
+    runCase(1.0f, true);  // METAL
+    runCase(5.0f, true);  // SPRING
+    runCase(6.0f, true);  // CONV
+
+    std::cout << "  [OK] 3e38 impulse / NaN / Inf: finite output, ceiling held, tail recovers\n";
+}
+
+// A user IR containing NaN/Inf/absurd samples must be sanitized
+// at load: CONV output stays finite and audible.
+void testUserIrNonFiniteSanitized()
+{
+    juce::File irFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("sdverb_test_ir_nan.wav");
+    const int numSamples = 22050;
+    juce::AudioBuffer<float> data(2, numSamples);
+    for (int n = 0; n < numSamples; ++n)
+    {
+        const float env = std::pow(10.0f, -3.0f * static_cast<float>(n) / 22050.0f);
+        const float noise = static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX) * 2.0f - 1.0f;
+        data.setSample(0, n, noise * env * 0.5f);
+        data.setSample(1, n, noise * env * 0.5f);
+    }
+    data.setSample(0, 100, std::nan(""));
+    data.setSample(1, 200, std::numeric_limits<float>::infinity());
+    data.setSample(0, 300, -std::numeric_limits<float>::infinity());
+    data.setSample(1, 400, 3.0e38f);
+    for (int n = 1000; n < 1100; ++n)
+        data.setSample(0, n, std::nan(""));
+
+    // Write a 32-bit float WAV by hand (JUCE's 16-bit writer
+    // would quantize the NaN/Inf away and hide the bug)
+    {
+        juce::FileOutputStream out(irFile);
+        CHECK(out.openedOk());
+        const int dataBytes = 2 * numSamples * 4;
+        out.write("RIFF", 4);
+        out.writeInt(36 + dataBytes);
+        out.write("WAVE", 4);
+        out.write("fmt ", 4);
+        out.writeInt(16);
+        out.writeShort(3); // IEEE float
+        out.writeShort(2);
+        out.writeInt(44100);
+        out.writeInt(44100 * 2 * 4);
+        out.writeShort(8);
+        out.writeShort(32);
+        out.write("data", 4);
+        out.writeInt(dataBytes);
+        for (int n = 0; n < numSamples; ++n)
+            for (int ch = 0; ch < 2; ++ch)
+                out.writeFloat(data.getSample(ch, n));
+        out.flush();
+    }
+
+    // Prove the file really carries a NaN (otherwise this test
+    // would not exercise the sanitize path)
+    {
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(irFile));
+        CHECK(reader != nullptr);
+        juce::AudioBuffer<float> back(2, 512);
+        CHECK(reader->read(&back, 0, 512, 0, true, true));
+        CHECK(!std::isfinite(back.getSample(0, 100)));
+    }
+
+    SDVerbAudioProcessor proc;
+    CHECK(proc.loadUserIrFile(irFile));
+    setParam(proc, "algo", 6.0f);
+    setParam(proc, "size", 100.0f);
+    setParam(proc, "decay", 2.0f);
+    setParam(proc, "mix", 100.0f);
+    setParam(proc, "gate_enabled", 0.0f);
+    setParam(proc, "duck_amount", 0.0f);
+    setParam(proc, "predelay", 0.0f);
+    proc.prepareToPlay(kSampleRate, 512);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double energy = 0.0;
+    for (int s = 0; s < static_cast<int>(2.0 * kSampleRate); s += 512)
+    {
+        buf.clear();
+        if (s == 0)
+            buf.setSample(0, 0, 1.0f);
+        if (s >= static_cast<int>(kSampleRate))
+            for (int n = 0; n < 512; ++n)
+                buf.setSample(0, n, 0.5f * std::sin(6.283185307179586f * 440.0f * (s + n) / 44100.0f));
+        proc.processBlock(buf, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 512; ++n)
+            {
+                const float v = buf.getSample(ch, n);
+                CHECK(std::isfinite(v));
+                energy += static_cast<double>(v) * v;
+            }
+    }
+    std::cout << "  NaN IR convolution energy=" << energy << "\n";
+    CHECK(energy > 1.0e-6);
+
+    std::cout << "  [OK] user IR with NaN/Inf samples sanitized, CONV output finite\n";
+}
+
+// 192 kHz end-to-end: finite, bounded, decaying tail; small and
+// large blocks; non-finite recovery.
+void test192kProcessor()
+{
+    constexpr double kSr192 = 192000.0;
+    juce::MidiBuffer midi;
+
+    auto runAlgo = [&](float algo, double seconds)
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", algo);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        setParam(proc, "decay", 1.0f);
+        setParam(proc, "predelay", 0.0f);
+        proc.prepareToPlay(kSr192, 512);
+        juce::AudioBuffer<float> buf(2, 512);
+        double firstEnergy = 0.0, secondEnergy = 0.0;
+        float peak = 0.0f;
+        const int total = static_cast<int>(seconds * kSr192);
+        for (int s = 0; s < total; s += 512)
+        {
+            buf.clear();
+            if (s == 0)
+            {
+                buf.setSample(0, 0, 1.0f);
+                buf.setSample(1, 0, 1.0f);
+            }
+            proc.processBlock(buf, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int n = 0; n < 512; ++n)
+                {
+                    const float v = buf.getSample(ch, n);
+                    CHECK(std::isfinite(v));
+                    peak = std::max(peak, std::abs(v));
+                    if (s < total / 2)
+                        firstEnergy += static_cast<double>(v) * v;
+                    else
+                        secondEnergy += static_cast<double>(v) * v;
+                }
+        }
+        std::cout << "  192k algo=" << algo << ": peak=" << peak
+                  << " first=" << firstEnergy << " second=" << secondEnergy << "\n";
+        CHECK(peak <= 0.978f);
+        CHECK(firstEnergy > 1.0e-6);
+        CHECK(secondEnergy < firstEnergy);
+    };
+    runAlgo(0.0f, 2.0); // DENSE
+    runAlgo(1.0f, 1.0); // METAL
+    runAlgo(5.0f, 1.0); // SPRING
+    runAlgo(6.0f, 1.0); // CONV
+
+    // Small block (32) and large block (16384) at 192 kHz
+    for (float algo : { 0.0f, 6.0f })
+    {
+        SDVerbAudioProcessor proc;
+        setParam(proc, "algo", algo);
+        setParam(proc, "mix", 100.0f);
+        setParam(proc, "gate_enabled", 0.0f);
+        setParam(proc, "duck_amount", 0.0f);
+        proc.prepareToPlay(kSr192, 32);
+        juce::AudioBuffer<float> small(2, 32);
+        for (int b = 0; b < 1500; ++b)
+        {
+            for (int n = 0; n < 32; ++n)
+                small.setSample(0, n, 0.3f * std::sin(6.283185307179586f * 440.0f * (b * 32 + n) / 192000.0f));
+            small.copyFrom(1, 0, small, 0, 0, 32);
+            proc.processBlock(small, midi);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int n = 0; n < 32; ++n)
+                    CHECK(std::isfinite(small.getSample(ch, n)));
+        }
+        juce::AudioBuffer<float> large(2, 16384);
+        large.clear();
+        large.setSample(0, 0, 3.0e38f);
+        proc.processBlock(large, midi);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int n = 0; n < 16384; ++n)
+                CHECK(std::isfinite(large.getSample(ch, n)));
+    }
+
+    std::cout << "  [OK] 192 kHz: finite, bounded, decaying; 32/16384-sample blocks safe\n";
+}
+
 } // namespace
 
 int main()
@@ -2086,6 +2513,10 @@ int main()
     testV150ChamberRoom();
     testV150TailModes();
     testV150Cpu();
+    testHostBypass();
+    testExtremeInputRecovery();
+    testUserIrNonFiniteSanitized();
+    test192kProcessor();
 
     std::cout << "All ProcessorTest checks PASSED.\n";
     return 0;

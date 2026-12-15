@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "Sanitize.h"
+
 // v1.3.1: see the same macro in dsp/FdnReverb.h. The per-sample function
 // must actually inline: GCC declined to inline processSample once the
 // fast path made it larger, which cost ~30% on the ducking path.
@@ -85,6 +87,14 @@ public:
                                        float duckRatio = 1.0f,
                                        float duckReleaseMs = 80.0f) noexcept
     {
+        gateThreshDb = finiteOr(gateThreshDb, -24.0f);
+        gateReleaseMs = finiteOr(gateReleaseMs, 30.0f);
+        duckAmountPercent = finiteOr(duckAmountPercent, 0.0f);
+        duckThreshDb = finiteOr(duckThreshDb, -36.0f);
+        duckRatio = finiteOr(duckRatio, 1.0f);
+        duckReleaseMs = finiteOr(duckReleaseMs, 80.0f);
+        holdSamples = std::max(0, holdSamples);
+
         // v1.4.0: ducking release is a parameter now (attack stays fixed
         // at 2 ms). Recompute the release alpha only when it changes
         // (same caching pattern as the gate release alpha below).
@@ -94,12 +104,22 @@ public:
             const float relSec = std::max(0.001f, duckReleaseMs * 0.001f);
             duckReleaseAlpha = std::exp(-1.0f / (relSec * static_cast<float>(sampleRate)));
         }
-        // 1. Shared Peak Envelope Follower
-        const float xPeak = std::max(std::abs(dryL), std::abs(dryR));
+        // 1. Shared Peak Envelope Follower. The peak is sanitized
+        // so a NaN/Inf dry sample cannot poison envIn (and with
+        // it every later gate/duck decision), and clamped so an
+        // extreme finite peak cannot hold the envelope open for
+        // seconds while it decays back.
+        const float xPeak = sanitizeSample(std::max(std::abs(dryL), std::abs(dryR)));
         if (xPeak > envIn)
             envIn = envAttackAlpha * envIn + (1.0f - envAttackAlpha) * xPeak;
         else
             envIn = envReleaseAlpha * envIn + (1.0f - envReleaseAlpha) * xPeak;
+        if (!std::isfinite(envIn))
+            envIn = 0.0f;
+        if (!std::isfinite(gateGain))
+            gateGain = 1.0f;
+        if (!std::isfinite(duckGain))
+            duckGain = 1.0f;
 
         // v1.3.1 fast path: with the gate off and no ducking, both gains
         // are 1.0 (ramping back there with the same time constants if they

@@ -37,6 +37,7 @@ target_sources(SDVerb PRIVATE
     Source/PluginEditor.h
     Source/dsp/FdnReverb.h
     Source/dsp/GateDucker.h
+    Source/dsp/Sanitize.h
     Source/dsp/FactoryPresets.h
     Source/dsp/RateTables.h
     Source/ui/RetroLookAndFeel.h

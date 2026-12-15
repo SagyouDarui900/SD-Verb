@@ -467,7 +467,9 @@ sdverb::FdnReverb::Algorithm SDVerbAudioProcessor::algoFromIndex(int idx) noexce
 // without touching any state, so existing presets are bit-identical.
 float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float decaySec, int tailMode, double sampleRate)
 {
-    const float xPeak = std::max(std::abs(dryL), std::abs(dryR));
+    // Sanitized so an extreme finite peak cannot hold the dry
+    // envelope (and with it the Reverse suppression) for seconds
+    const float xPeak = sdverb::sanitizeSample(std::max(std::abs(dryL), std::abs(dryR)));
     if (xPeak > tailDryEnv)
         tailDryEnv = xPeak;
     else
@@ -657,15 +659,19 @@ void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSam
             l *= limGain;
             r *= limGain;
         }
-        outL[i] = l;
-        outR[i] = r;
+        // Final guard: the DSP paths above guarantee finite
+        // samples, but a non-finite value must never reach the
+        // host buffer (it would poison everything downstream).
+        outL[i] = sdverb::sanitizeFinite(l);
+        outR[i] = sdverb::sanitizeFinite(r);
     }
-    outLimGain = limGain;
+    outLimGain = std::isfinite(limGain) ? limGain : 1.0f;
 }
 
 void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+    wasBypassed = false;
 
     const int numSamples = buffer.getNumSamples();
     const int numInputChannels = getTotalNumInputChannels();
@@ -869,6 +875,17 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
                 float wetL = convOutBuffer.getSample(0, i);
                 float wetR = convOutBuffer.getSample(1, i);
+                // Convolution self-recovery: the IR and the input
+                // are sanitized, so this should never trigger. If
+                // a non-finite sample ever appears, clear the
+                // convolver state instead of staying poisoned.
+                if (!std::isfinite(wetL + wetR))
+                {
+                    wetL = 0.0f;
+                    wetR = 0.0f;
+                    convolution.reset();
+                    convWetPost.reset();
+                }
                 const float dampAlpha = reverbEngine.getDampingAlpha(curDamping);
                 convWetPost.processSample(wetL, wetR, dampAlpha, lofiEnabled, wetL, wetR);
 
@@ -997,6 +1014,15 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             freezeExhausted = false;
             freezeSilentCounter = 0;
         }
+        // Belt and braces: FdnReverb guarantees finite output
+        // (read-side guards + a final reset), so this never
+        // triggers in practice.
+        if (!std::isfinite(wetL + wetR))
+        {
+            wetL = 0.0f;
+            wetR = 0.0f;
+            reverbEngine.reset();
+        }
 
         // 1b. v1.3.0 wet path: early reflections + wet-only EQ
         // v1.3.1: both are skipped at their bypass values (ER 0%, WetEq
@@ -1038,6 +1064,75 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
     duckGainAtomic.store(lastGdResult.duckGain, std::memory_order_relaxed);
     audioSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_relaxed);
+}
+
+void SDVerbAudioProcessor::resetDspState()
+{
+    reverbEngine.reset();
+    gateDucker.reset();
+    wetEq.reset();
+    earlyRefl.reset();
+    wetDelay.reset();
+    convolution.reset();
+    convWetPost.reset();
+    outLimGain = 1.0f;
+    tailGain = 1.0f;
+    tailDryEnv = 0.0f;
+    tailSamplesSinceDryEnd = 1 << 24;
+    lastTailMode = -1;
+    freezeExhausted = false;
+    freezeSilentCounter = 0;
+    silentSampleCounter = 0;
+    scopeSampleCounter = 0;
+    scopeMaxDry = 0.0f;
+    scopeMaxWet = 0.0f;
+    scopeMinDuck = 1.0f;
+}
+
+void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    // State handling: reset once when bypass starts. The old
+    // behaviour (JUCE default bypass, state untouched) resumed
+    // the pre-bypass tail on unbypass, so a tail from seconds
+    // earlier could reappear under unrelated audio. Resetting on
+    // entry makes unbypass start from silence: the pre-delay
+    // line refills from the unbypass moment, exactly like a
+    // fresh prepareToPlay. Resetting only on entry (not per
+    // block) avoids refilling megabytes of delay lines every
+    // bypassed block.
+    if (!wasBypassed)
+    {
+        wasBypassed = true;
+        resetDspState();
+    }
+
+    const int numSamples = buffer.getNumSamples();
+    const int numInputChannels = getTotalNumInputChannels();
+    const int numOutputChannels = getTotalNumOutputChannels();
+    if (numSamples == 0 || numOutputChannels < 1)
+        return;
+
+    // Dry pass-through at 0 latency (normal processing also
+    // reports 0 latency, so bypassing does not shift timing).
+    // Channels with a matching input already hold the dry signal
+    // (in-place buffer); output channels beyond the input count
+    // (mono in -> stereo out) receive a copy of input channel 0
+    // instead of the silence JUCE's default bypass would leave.
+    for (int ch = 0; ch < numOutputChannels; ++ch)
+    {
+        if (numInputChannels < 1)
+        {
+            buffer.clear(ch, 0, numSamples);
+        }
+        else if (ch >= numInputChannels)
+        {
+            buffer.copyFrom(ch, 0, buffer, 0, 0, numSamples);
+        }
+    }
+    for (int ch = numOutputChannels; ch < buffer.getNumChannels(); ++ch)
+        buffer.clear(ch, 0, numSamples);
 }
 
 double SDVerbAudioProcessor::getTailLengthSeconds() const
@@ -1396,13 +1491,13 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     //    The fade is applied BEFORE the reverse below: a reversed IR swells
     //    from quiet to loud, and fading it afterwards would attenuate its
     //    loud end to silence.
-    const float safeDecay = std::max(0.05f, decaySec);
+    const float safeDecay = std::max(0.05f, sdverb::finiteOr(decaySec, 0.8f));
     for (int i = 0; i < trimmedSamples; ++i)
     {
         const float t = static_cast<float>(i) / static_cast<float>(sourceSr);
         const float gain = std::pow(10.0f, -3.0f * t / safeDecay);
         for (int ch = 0; ch < effective.getNumChannels(); ++ch)
-            effective.setSample(ch, i, effective.getSample(ch, i) * gain);
+            effective.setSample(ch, i, sdverb::sanitizeSample(effective.getSample(ch, i) * gain));
     }
 
     // 4. Reverse the IR before loading (if requested)
@@ -1515,6 +1610,18 @@ bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file, bool notifyHos
     juce::AudioBuffer<float> ir(2, numSamples);
     ir.copyFrom(0, 0, temp, 0, 0, numSamples);
     ir.copyFrom(1, 0, temp, reader->numChannels >= 2 ? 1 : 0, 0, numSamples);
+
+    // Sanitize the IR samples: a float WAV can legally contain
+    // NaN/Inf (or absurd magnitudes), and a single non-finite IR
+    // sample would make every convolution output non-finite.
+    // Non-finite samples become silence; finite samples are
+    // clamped to the same safe bound as live input.
+    for (int ch = 0; ch < ir.getNumChannels(); ++ch)
+    {
+        float* data = ir.getWritePointer(ch);
+        for (int n = 0; n < numSamples; ++n)
+            data[n] = sdverb::sanitizeSample(data[n]);
+    }
 
     {
         // Publish under irLock. The file read above ran without the
