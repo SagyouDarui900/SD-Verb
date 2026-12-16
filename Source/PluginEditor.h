@@ -151,14 +151,15 @@ private:
     int lastAbSlot = 0;
     bool lastMixLock = false;
 
-    // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + mode-specific row + diffusion row)
+    // Column 1: SPACE CORE (9-mode selector + 2x2 knobs + packed
+    // mode / diffusion rows; row count depends on the mode)
     juce::ComboBox modeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAttachment;
     LabeledKnob sizeKnob, decayKnob, predelayKnob, predelayRateKnob, dampingKnob;
-    // Mode-specific row 3 (shown only in their mode)
+    // Mode-specific row (shown only in their mode)
     LabeledKnob modDepthKnob, modRateKnob, shimAmountKnob, shimIntervalKnob;
-    // v1.5.0 Diffusion (row 4, FDN cores only: DENSE / PLATE / MOD /
-    // SHIMMER / CHAMBER / ROOM)
+    // v1.5.0 Diffusion (FDN cores only: DENSE / PLATE / MOD /
+    // SHIMMER / CHAMBER / ROOM; packed into row 3 or 4)
     LabeledKnob diffusionKnob;
     juce::Label irSelectLabel;
     juce::ComboBox irSelectBox;
@@ -184,7 +185,7 @@ private:
     LabeledKnob lowCutKnob, highCutKnob, widthKnob, mixKnob;
     // v1.4.0 output / ER parameters (row 3)
     LabeledKnob outGainKnob, erBalanceKnob;
-    // v1.5.0 Band Decay (row 4, three across; FDN cores only)
+    // v1.5.0 Band Decay (three across; FDN cores only, packed row)
     LabeledKnob decayLowKnob, decayMidKnob, decayHighKnob;
 
     // v1.3.0 bottom strip: WET & SYNC
@@ -216,19 +217,20 @@ private:
     //    gusset inner triangles, partial inner frame)
     //  - taps: mid-width textInverted branch lines, vias filled
     //  - gussets: auxiliary-width textInverted outer triangles
-    //  - rosette cells: headerBandBg / textInverted fills with
-    //    textInverted / mainAccent outlines (light cells double-framed)
+    //  - honeycomb cells: subDecor accent / textInverted fills,
+    //    textInverted outlines and mainAccent inner frames on
+    //    every cell (no dark fills)
     //  - main area Zone C gutter wiring: auxiliary-width borderLine
     juce::Path decorMainFramePath;
     juce::Path decorAuxFramePath;
     juce::Path decorTapPath;
     juce::Path decorViaFillPath;
     juce::Path decorGussetPath;
-    juce::Path decorDarkCellFillPath;
+    juce::Path decorAccentCellFillPath;
     juce::Path decorLightCellFillPath;
-    juce::Path decorDarkCellOutlinePath;
+    juce::Path decorAccentCellOutlinePath;
     juce::Path decorLightCellOutlinePath;
-    juce::Path decorLightCellInnerPath;
+    juce::Path decorCellInnerPath;
     juce::Path mainDecorStrokePath;
     // Stepped fade vias in the sidebar loop (first centre cached
     // here in device coordinates; spacing is in base pixels and

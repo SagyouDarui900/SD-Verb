@@ -105,29 +105,40 @@ private:
         // v1.5.0: narrowed from 182 px to 120 px (the "(1.28s)" window
         // length moved to a tiny caption inside the plot, top right),
         // so the badge no longer collides with MIX LOCK / A / B /
-        // preset in the editor's header row. Below 120 px the badge
-        // shrinks proportionally (the editor's layout uses the same
-        // formula) and the font scales with it.
-        const float badgeH = 17.0f;
-        const float badgeW = juce::jmin(120.0f, area.getWidth() * 0.32f);
+        // preset in the editor's header row. The badge height, the
+        // 120 px width cap and the text inset all scale with
+        // decorScale (the editor's layout reserves the same width
+        // formula), and the width also follows the scope frame
+        // width (0.32 of it). Text is textMain on the orange fill
+        // (white is 2.33:1) in mono at 10.5 pt or above: Audiowide
+        // at this size loses its counters. At the minimum size
+        // (decorScale 0.75) the badge is 90 x 12.75 px and the
+        // 14-character text at mono 10.5 pt needs a 0.92 horizontal
+        // fit scale, inside the 0.85 floor below.
+        const float ds = decorScale;
+        const float badgeH = 17.0f * ds;
+        const float badgeW = juce::jmin(120.0f * ds, area.getWidth() * 0.32f);
         const auto badgeRect = juce::Rectangle<float>(area.getX(), area.getY(), badgeW, badgeH);
         g.setColour(pal.mainAccent);
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
-        g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.displayFont(9.8f * juce::jmin(1.0f, badgeW / 120.0f)));
-        g.drawFittedText("ENVELOPE SCOPE", badgeRect.reduced(6.0f, 0.0f).toNearestInt(),
+        g.setColour(pal.textMain);
+        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 11.0f * ds)));
+        g.drawFittedText("ENVELOPE SCOPE", badgeRect.reduced(6.0f * ds, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
         // Reserve left gutter for dB scale labels and top padding below
         // header badge. 44 px at scale 1 (was 34): "-24 dB" / "-48 dB"
         // at mono 10.5 pt are ~38 px wide and clipped to "-24 d" in
-        // 30 px. The gutter and the label font scale with decorScale
-        // together so the labels keep fitting; the top trim is the
-        // badge height plus half the label height so the "0 dB"
-        // label never overlaps the badge.
-        const float labelW = 44.0f * decorScale;
-        const auto plotArea = area.withTrimmedLeft(labelW).withTrimmedTop(17.0f + 7.0f * decorScale);
+        // 30 px. The label font now has a 10.5 pt floor, so below
+        // scale 1 the gutter and the label height stop shrinking at
+        // their scale-1 values (44 / 12 px) instead of following
+        // decorScale down; the top trim is the scaled badge height
+        // plus half the label height so the "0 dB" label never
+        // overlaps the badge.
+        const float labelW = juce::jmax(44.0f * decorScale, 44.0f);
+        const float labelH = juce::jmax(12.0f * decorScale, 12.0f);
+        const auto plotArea = area.withTrimmedLeft(labelW).withTrimmedTop(badgeH + 7.0f * decorScale);
         if (plotArea.getWidth() <= 4.0f || plotArea.getHeight() <= 4.0f)
             return;
 
@@ -151,10 +162,10 @@ private:
 
         // dB scale labels on the left
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.monoFont(10.5f * decorScale));
-        g.drawText("0 dB",   juce::Rectangle<float>(area.getX(), y0db - 6.0f * decorScale,  labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
-        g.drawText("-24 dB", juce::Rectangle<float>(area.getX(), y24db - 6.0f * decorScale, labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
-        g.drawText("-48 dB", juce::Rectangle<float>(area.getX(), y48db - 6.0f * decorScale, labelW - 4.0f * decorScale, 12.0f * decorScale), juce::Justification::centredRight, false);
+        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 10.5f * decorScale)));
+        g.drawText("0 dB",   juce::Rectangle<float>(area.getX(), y0db - labelH * 0.5f,  labelW - 4.0f * decorScale, labelH), juce::Justification::centredRight, false);
+        g.drawText("-24 dB", juce::Rectangle<float>(area.getX(), y24db - labelH * 0.5f, labelW - 4.0f * decorScale, labelH), juce::Justification::centredRight, false);
+        g.drawText("-48 dB", juce::Rectangle<float>(area.getX(), y48db - labelH * 0.5f, labelW - 4.0f * decorScale, labelH), juce::Justification::centredRight, false);
 
         auto ampToY = [&plotArea](float amp) -> float
         {
@@ -238,11 +249,17 @@ private:
         }
 
         // v1.5.0: scope window length, moved out of the header badge.
-        // Tiny neutral-grey caption at the top right inside the plot,
-        // drawn last so it stays readable over the waveform.
-        g.setColour(pal.borderLine);
-        g.setFont(lookAndFeel.monoFont(8.5f * decorScale));
-        g.drawText("(1.28 s)", juce::Rectangle<float>(plotArea.getRight() - 44.0f * decorScale, plotArea.getY() + 1.0f * decorScale, 42.0f * decorScale, 10.0f * decorScale),
+        // Caption at the top right inside the plot, drawn last so
+        // it stays readable over the waveform. Mono 10.5 pt or
+        // above in textDisabled (the former 8.5 pt in borderLine
+        // was 1.46:1 on white); the rectangle keeps its scale-1
+        // size (58 x 12 px) below scale 1 so the 8-character text
+        // (~50 px at 10.5 pt) still fits at the minimum size.
+        const float captionW = juce::jmax(58.0f * decorScale, 58.0f);
+        const float captionH = juce::jmax(12.0f * decorScale, 12.0f);
+        g.setColour(pal.textDisabled);
+        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 10.5f * decorScale)));
+        g.drawText("(1.28 s)", juce::Rectangle<float>(plotArea.getRight() - captionW, plotArea.getY() + 1.0f * decorScale, captionW, captionH),
                    juce::Justification::centredRight, false);
     }
 
@@ -262,8 +279,11 @@ private:
         g.setColour(pal.headerBandBg);
         g.fillRoundedRectangle(badgeRect, badgeH * 0.5f);
 
+        // White text stays on the dark headerBandBg fill; the font
+        // is mono at 10.5 pt or above (Audiowide at 9.8 pt loses
+        // its counters), matching the scope badge.
         g.setColour(pal.textInverted);
-        g.setFont(lookAndFeel.displayFont(9.8f * ds));
+        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 11.0f * ds)));
         g.drawFittedText("SHAPE GUIDE", badgeRect.reduced(6.0f * ds, 0.0f).toNearestInt(),
                          juce::Justification::centred, 1, 0.85f);
 
@@ -305,9 +325,10 @@ private:
         g.fillEllipse(midX - 2.8f * ds, barY - 2.8f * ds, 5.6f * ds, 5.6f * ds);
 
         g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.monoFont(11.0f * ds));
-        g.drawText("L", juce::Rectangle<float>(widthBarArea.getX(), midY - 7.0f * ds, 14.0f * ds, 14.0f * ds), juce::Justification::centredLeft, false);
-        g.drawText("R", juce::Rectangle<float>(widthBarArea.getRight() - 14.0f * ds, midY - 7.0f * ds, 14.0f * ds, 14.0f * ds), juce::Justification::centredRight, false);
+        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 11.0f * ds)));
+        const float lrSize = juce::jmax(14.0f * ds, 14.0f);
+        g.drawText("L", juce::Rectangle<float>(widthBarArea.getX(), midY - lrSize * 0.5f, lrSize, lrSize), juce::Justification::centredLeft, false);
+        g.drawText("R", juce::Rectangle<float>(widthBarArea.getRight() - lrSize, midY - lrSize * 0.5f, lrSize, lrSize), juce::Justification::centredRight, false);
     }
 
     juce::Rectangle<float> guideArea() const

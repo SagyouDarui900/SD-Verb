@@ -23,9 +23,13 @@ namespace sdverb
  *  - Rotary: sd::ui::drawKnob (9 outer dots, 270-degree sweep,
  *    centre snapped to a pixel centre, all small dimensions scale
  *    with the limiting knob dimension)
- *  - Buttons: rounded corners, ON = accent fill + inverted text,
- *    OFF = base fill + accent outline; darkStyle buttons use textMain
- *    as the accent
+ *  - Buttons: rounded corners, ON = accent fill + textMain text
+ *    (white on the orange accent is only 2.33:1), OFF = base fill +
+ *    accent outline; darkStyle buttons use textMain as the accent
+ *    and keep inverted text on the dark fill. Single-shot action
+ *    buttons (component property "singleShot") are always base fill
+ *    + accent outline with a triangle marker in the top-right
+ *    corner, so they read differently from state toggles
  *  - Combo boxes: 4.5-ish rounded corners (0.28 * height), textMain
  *    outline, triangle arrow
  */
@@ -47,7 +51,8 @@ public:
         setColour(juce::PopupMenu::backgroundColourId, sd::ui::kPalette.baseBg);
         setColour(juce::PopupMenu::textColourId, sd::ui::kPalette.textMain);
         setColour(juce::PopupMenu::highlightedBackgroundColourId, sd::ui::kPalette.mainAccent);
-        setColour(juce::PopupMenu::highlightedTextColourId, sd::ui::kPalette.textInverted);
+        // textMain, not white: white on mainAccent is 2.33:1.
+        setColour(juce::PopupMenu::highlightedTextColourId, sd::ui::kPalette.textMain);
     }
 
     const sd::ui::ThemePalette& palette() const noexcept { return sd::ui::kPalette; }
@@ -85,12 +90,31 @@ public:
         // Capped like button text: at height 24 the uncapped 0.68 factor
         // gave 16.3 pt, which ellipsized "DUCK: SINGLE" in the bottom
         // strip combo.
-        return monoFont(juce::jlimit(10.0f, 14.0f * uiScale, cb.getHeight() * 0.68f));
+        return monoFont(juce::jlimit(10.5f, 14.0f * uiScale, cb.getHeight() * 0.68f));
     }
 
     juce::Font getPopupMenuFont() override
     {
-        return monoFont(13.0f);
+        // Follows the editor scale like the combo/button text caps
+        // above (the monoFont() getter itself still takes the size
+        // as given; only this call site applies uiScale).
+        return monoFont(juce::jmax(10.5f, 13.0f * uiScale));
+    }
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        // Height-proportional insets instead of the JUCE default
+        // fixed 30 px right margin: drawComboBox() places the
+        // arrow centre at w - 0.625*h with half-width 0.19*h, so
+        // the arrow's left edge is at w - 0.815*h. Reserving
+        // 0.95*h on the right keeps a 0.135*h gap between the text
+        // and the arrow at every height, and the 0.27*h left inset
+        // matches the former 6 px at height 22.
+        const int h = box.getHeight();
+        const int left = juce::roundToInt(static_cast<float>(h) * 0.27f);
+        const int rightMargin = juce::roundToInt(static_cast<float>(h) * 0.95f);
+        label.setBounds(left, 1, juce::jmax(10, box.getWidth() - left - rightMargin), h - 2);
+        label.setFont(getComboBoxFont(box));
     }
 
     void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h,
@@ -107,11 +131,12 @@ public:
         sd::ui::drawKnob(g, juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
                                                    static_cast<float>(w), static_cast<float>(h)),
                          sliderPos, s.isMouseOverOrDragging(), s.isMouseButtonDown(),
-                         s.isEnabled(), bipolar, center);
+                         s.isEnabled(), bipolar, center,
+                         juce::Component::getApproximateScaleFactorForComponent(&s));
     }
 
     void drawButtonBackground(juce::Graphics& g, juce::Button& b, const juce::Colour&,
-                              bool, bool) override
+                              bool, bool isDown) override
     {
         const auto& p = palette();
         auto bounds = b.getLocalBounds().toFloat().reduced(0.8f);
@@ -121,15 +146,32 @@ public:
         const float rad = juce::jmin(5.0f * uiScale, bounds.getWidth() * 0.25f, bounds.getHeight() * 0.45f);
         const bool on = b.getToggleState();
         const bool isDark = b.getProperties().getWithDefault("darkStyle", false);
+        // Single-shot actions (LOAD IR) never show the ON fill:
+        // white fill + accent outline + corner triangle, with a
+        // subDecor fill only while pressed.
+        const bool singleShot = b.getProperties().getWithDefault("singleShot", false);
         const juce::Colour accent = isDark ? p.textMain : p.mainAccent;
         const juce::Colour border = b.isEnabled() ? accent : p.borderLine;
 
-        g.setColour(on ? border : p.baseBg);
+        if (singleShot)
+            g.setColour(isDown && b.isEnabled() ? p.subDecor : p.baseBg);
+        else
+            g.setColour(on ? border : p.baseBg);
         g.fillRoundedRectangle(bounds, rad);
-        if (!on)
+        if (singleShot || !on)
         {
             g.setColour(border);
             g.drawRoundedRectangle(bounds, rad, sd::ui::kFrameLine * uiScale);
+        }
+        if (singleShot)
+        {
+            const float marker = juce::jmin(7.0f * uiScale, bounds.getHeight() * 0.32f);
+            juce::Path tri;
+            tri.addTriangle(bounds.getRight() - 1.5f, bounds.getY() + 1.5f,
+                            bounds.getRight() - 1.5f, bounds.getY() + 1.5f + marker,
+                            bounds.getRight() - 1.5f - marker, bounds.getY() + 1.5f);
+            g.setColour(border);
+            g.fillPath(tri);
         }
     }
 
@@ -137,10 +179,16 @@ public:
     {
         const auto& p = palette();
         const bool on = b.getToggleState();
-        g.setColour(!b.isEnabled() ? p.textDisabled : on ? p.textInverted : p.textMain);
+        const bool isDark = b.getProperties().getWithDefault("darkStyle", false);
+        // ON text on the orange accent is textMain (white is only
+        // 2.33:1 there); darkStyle ON buttons keep white text on
+        // the dark fill.
+        g.setColour(!b.isEnabled() ? p.textDisabled
+                    : on ? (isDark ? p.textInverted : p.textMain)
+                         : p.textMain);
         // Cap the font size: height-proportional sizing made tall
         // buttons' text huge and ellipsized narrow ones.
-        const float fs = juce::jlimit(10.0f, 14.0f * uiScale, static_cast<float>(b.getHeight()) * 0.52f);
+        const float fs = juce::jlimit(10.5f, 14.0f * uiScale, static_cast<float>(b.getHeight()) * 0.52f);
         g.setFont(monoFont(fs));
         g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3, 1), juce::Justification::centred, 1, 0.65f);
     }
