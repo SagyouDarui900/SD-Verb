@@ -150,7 +150,7 @@ All 47 parameters support DAW automation and project save.
 
 ### Installation
 
-Installer (recommended):
+#### Installer (recommended)
 
 1. Download `SD-Verb-<version>-win64-setup.exe` from the GitHub Releases page and run it. `SD-Verb.vst3` is placed in the following directory.
    ```text
@@ -159,7 +159,7 @@ Installer (recommended):
    If Windows SmartScreen shows a warning, select "More info" and then "Run anyway".
 2. Start the DAW and rescan VST3 plugins.
 
-ZIP (manual placement):
+#### ZIP (manual placement)
 
 1. Download `SD-Verb-Windows-x64.zip` from the GitHub Releases page and extract it.
 2. Copy the `SD-Verb.vst3` folder to the following directory. Placing it in the `SD-Audio` subfolder is also supported.
@@ -193,7 +193,9 @@ ctest --test-dir build -C Release --output-on-failure
 
 - `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`
 
-## Directory Structure
+## Notes on Specifications
+
+### Directory Structure
 
 ```text
 SD-Verb/
@@ -220,8 +222,13 @@ SD-Verb/
 └── Tests/                   # Unit and integration tests
 ```
 
+## Notes
+
+- This plugin was created with the support of generative AI. Support for environment-specific issues and feature requests may not be available. Pull requests for bug fixes are welcome.
+- The author is not responsible for any damage or problems arising from the use of this software.
+
 ## License
 
-- **Plugin source code**: [MIT License](LICENSE)
+- **Plugin source code**: [MIT License](LICENSE) (Copyright (c) 2026 🈂️行)
 - **Embedded fonts** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
 - **JUCE 8**: See the [JUCE license terms](https://juce.com/juce-8-licence/)

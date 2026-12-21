@@ -150,7 +150,7 @@
 
 ### インストール
 
-インストーラー版（推奨）:
+#### インストーラー版（推奨）
 
 1. GitHub の Releases ページから `SD-Verb-<バージョン>-win64-setup.exe` を取得し、実行します。`SD-Verb.vst3` は次のディレクトリに配置されます。
    ```text
@@ -159,7 +159,7 @@
    Windows SmartScreen の警告が表示された場合は、「詳細情報」を選択してから「実行」を選択します。
 2. DAW を起動し、VST3 プラグインの再スキャンを実行します。
 
-ZIP 版（手動配置）:
+#### ZIP 版（手動配置）
 
 1. GitHub の Releases ページから `SD-Verb-Windows-x64.zip` を取得し、展開します。
 2. `SD-Verb.vst3` フォルダを次のディレクトリに配置します。`SD-Audio` サブフォルダ内への配置も可能です。
@@ -193,7 +193,9 @@ ctest --test-dir build -C Release --output-on-failure
 
 - `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`
 
-## ディレクトリ構成
+## 仕様上の補足
+
+### ディレクトリ構成
 
 ```text
 SD-Verb/
@@ -220,8 +222,13 @@ SD-Verb/
 └── Tests/                   # 単体・統合テスト群
 ```
 
+## 注意事項
+
+- 本プラグインは生成 AI のサポートを受けて作成されました。個別の環境依存の不具合や機能追加要望には対応できない場合があります。不具合修正等のプルリクエストは受け付けています。
+- 本ソフトウェアの使用によって生じた損害や障害について、作成者は責任を負いません。
+
 ## ライセンス
 
-- **本体ソースコード**: [MIT License](LICENSE)
+- **本体ソースコード**: [MIT License](LICENSE)（Copyright (c) 2026 🈂️行）
 - **組み込みフォント** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1（`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`）
-- **JUCE 8**: [JUCE ライセンス条項](https://juce.com/juce-8-licence/) に準拠
+- **JUCE 8**: [JUCE ライセンス条項](https://juce.com/juce-8-licence/) に準拠します。
