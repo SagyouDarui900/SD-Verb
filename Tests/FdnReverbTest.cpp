@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -465,7 +466,16 @@ void checkPowReduction()
             CHECK(std::isfinite(outL) && std::isfinite(outR));
             r.energy += static_cast<double>(outL) * outL + static_cast<double>(outR) * outR;
             r.peak = std::max(r.peak, static_cast<double>(std::max(std::abs(outL), std::abs(outR))));
-            r.checksum += static_cast<double>(outL) * (1 + (n % 97)) + static_cast<double>(outR) * (1 + (n % 89));
+            // Weighted sum of absolute values, not a signed sum:
+            // the signed version is phase-sensitive and swung by
+            // 3.7% between -O0 and -O3 / across machines (feedback
+            // decorrelates the tail waveform) while the energy
+            // moved only 3.2e-5 relative. The absolute sum keeps
+            // the per-sample timing weights but drifts like the
+            // energy, so it works as a cross-environment
+            // fingerprint.
+            r.checksum += std::abs(static_cast<double>(outL)) * (1 + (n % 97))
+                        + std::abs(static_cast<double>(outR)) * (1 + (n % 89));
         }
         r.powCount = verb.getFeedbackGainPowCount() - powBefore;
         return r;
@@ -505,16 +515,20 @@ void checkPowReduction()
     }
 
     // Sound fingerprint vs the pre-change code (impulse sweep).
+    // Energy/peak references are from the pre-change code; the
+    // checksum references were re-captured on 2026-12-22 when the
+    // checksum switched to a weighted absolute sum.
     // DENSE/SHIMMER must be bit-identical in exact arithmetic;
     // METAL/SPRING use gR = gL * c, which differs from the direct
     // pow by a few float ulps. The 1e-3 relative tolerance also
     // covers cross-environment floating-point drift: the sweep
-    // runs std::pow every sample inside a feedback loop, so libm
-    // and CPU differences between machines (first seen on the
-    // GitHub Linux runner, 2026-12-22: energy drift 3.2e-5
-    // relative, checksum drift above 1e-4) accumulate over the
-    // 2 s sweep. A real DSP change shifts these values by far
-    // more than 1e-3 (cf. V131PerfTest, which uses 1%).
+    // runs std::pow every sample inside a feedback loop, so libm,
+    // CPU and compiler differences between machines accumulate
+    // over the 2 s sweep (first seen on the GitHub Linux runner,
+    // 2026-12-22: energy drift 3.2e-5 relative). The checksum is
+    // a weighted absolute sum for the same reason (see runSweep).
+    // A real DSP change shifts these values by far more than
+    // 1e-3 (cf. V131PerfTest, which uses 1%).
     struct Fingerprint
     {
         const char* name;
@@ -523,17 +537,18 @@ void checkPowReduction()
         double energy, peak, checksum;
     };
     const Fingerprint fingerprints[] = {
-        { "DENSE band-off", sdverb::FdnReverb::Algorithm::Dense,   1.0f, 1.0f, 1.0f, 5.0128078428736371, 0.26306211948394775, 206.56535122608454 },
-        { "DENSE band-on",  sdverb::FdnReverb::Algorithm::Dense,   2.0f, 0.5f, 3.0f, 4.78712598843655,   0.26092961430549622, 142.80412201456713 },
-        { "DENSE band-low", sdverb::FdnReverb::Algorithm::Dense,   2.5f, 1.0f, 1.0f, 5.3238347693483412, 0.26322722434997559, 158.77145960025302 },
-        { "METAL",          sdverb::FdnReverb::Algorithm::Metal,   1.0f, 1.0f, 1.0f, 2.4007173597243381, 0.13476055860519409, 30.864456003174524 },
-        { "SPRING",         sdverb::FdnReverb::Algorithm::Spring,  1.0f, 1.0f, 1.0f, 2.5049744023315643, 0.09311956912279129, -118.60338101432558 },
-        { "SHIMMER",        sdverb::FdnReverb::Algorithm::Shimmer, 1.0f, 1.0f, 1.0f, 5.0095256142117783, 0.26306211948394775, 194.24312100617044 },
+        { "DENSE band-off", sdverb::FdnReverb::Algorithm::Dense,   1.0f, 1.0f, 1.0f, 5.0128078428736371, 0.26306211948394775, 14360.563450093896 },
+        { "DENSE band-on",  sdverb::FdnReverb::Algorithm::Dense,   2.0f, 0.5f, 3.0f, 4.78712598843655,   0.26092961430549622, 12689.35670859821 },
+        { "DENSE band-low", sdverb::FdnReverb::Algorithm::Dense,   2.5f, 1.0f, 1.0f, 5.3238347693483412, 0.26322722434997559, 17355.37459331553 },
+        { "METAL",          sdverb::FdnReverb::Algorithm::Metal,   1.0f, 1.0f, 1.0f, 2.4007173597243381, 0.13476055860519409, 9398.0756787139362 },
+        { "SPRING",         sdverb::FdnReverb::Algorithm::Spring,  1.0f, 1.0f, 1.0f, 2.5049744023315643, 0.09311956912279129, 11252.232631318673 },
+        { "SHIMMER",        sdverb::FdnReverb::Algorithm::Shimmer, 1.0f, 1.0f, 1.0f, 5.0095256142117783, 0.26306211948394775, 14339.144193705373 },
     };
     for (const auto& fp : fingerprints)
     {
         const auto r = runSweep(fp.algo, fp.lo, fp.mid, fp.hi, false);
-        std::cout << "  fingerprint " << fp.name << ": energy=" << r.energy
+        std::cout << std::setprecision(17)
+                  << "  fingerprint " << fp.name << ": energy=" << r.energy
                   << " (expected " << fp.energy << ") checksum=" << r.checksum
                   << " (expected " << fp.checksum << ")\n";
         CHECK(std::abs(r.energy - fp.energy) <= 1.0e-3 * fp.energy);
