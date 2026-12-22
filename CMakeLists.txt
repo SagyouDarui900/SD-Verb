@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDVerb VERSION 1.5.9)
+project(SDVerb VERSION 1.6.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +11,14 @@ add_subdirectory(JUCE)
 
 juce_add_plugin(SDVerb
     COMPANY_NAME "SD-Audio"
-    PLUGIN_MANUFACTURER_CODE Sdau
+    # Audit fix 2026-12-22: manufacturer code unified to SgDr
+    # (SD-EQ is SDsr, the other SD-Audio plugins are SgDr; SD-Verb
+    # was the odd one out with Sdau). The plugin code Sdvb is
+    # unchanged and COMPANY_NAME / Vendor "SD-Audio" is unchanged.
+    # This changes the VST3 UID: existing projects will not
+    # recognise the new build as the old plugin and need the plugin
+    # re-inserted (the user approved this: they are the only user).
+    PLUGIN_MANUFACTURER_CODE SgDr
     PLUGIN_CODE Sdvb
     FORMATS VST3
     PRODUCT_NAME "SD-Verb"
@@ -128,6 +135,49 @@ target_link_libraries(ProcessorTest
 
 
 add_test(NAME ProcessorTest COMMAND ProcessorTest)
+
+# Audit fixes 2026-12-22 (P0-P2): missing user IR alert, external
+# sidechain trigger, bypass tail fade-out, Wet Mid frequency,
+# A/B slot persistence, scope FIFO clear on bypass.
+juce_add_console_app(V160AuditFixesTest PRODUCT_NAME "SDVerb_V160AuditFixesTest")
+
+target_sources(V160AuditFixesTest PRIVATE
+    Tests/V160AuditFixesTest.cpp
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+)
+
+target_include_directories(V160AuditFixesTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_compile_definitions(V160AuditFixesTest PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JucePlugin_Name="SD-Verb"
+)
+
+target_link_libraries(V160AuditFixesTest
+    PRIVATE
+        SDVerb_Assets
+        juce::juce_audio_utils
+        juce::juce_audio_formats
+        juce::juce_dsp
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+add_test(NAME V160AuditFixesTest COMMAND V160AuditFixesTest)
+
+# Timing-sensitive tests (audit fix 2026-12-22): these assert on
+# wall-clock timing / CPU and flake under load or under a sanitizer,
+# so the ASan/UBSan CI job excludes them with -LE perf. They still
+# run in the normal Linux and Windows CI jobs.
+set_tests_properties(V131PerfTest ProcessorTest PROPERTIES LABELS perf)
 
 # ER BAL 5.0% reproduction investigation (user report 2026-12-08)
 juce_add_console_app(ErBalReproTest PRODUCT_NAME "SDVerb_ErBalReproTest")

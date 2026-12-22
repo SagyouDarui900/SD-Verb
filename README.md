@@ -7,8 +7,8 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (x64)
 - **フレームワーク**: JUCE 8 (C++20)
-- **バージョン**: 1.5.9
-- **ライセンス**: MIT License（本体ソースコード）
+- **バージョン**: 1.6.0
+- **ライセンス**: MIT License（本体ソースコード）。JUCE 8 でビルドした VST3 バイナリには AGPLv3 の条件が適用されます（「ライセンス」を参照）
 
 ## 主な機能
 
@@ -19,7 +19,7 @@
   - `MOD`: `DENSE` の FDN に LFO でディレイ長を変調するモード（`Mod Depth`、`Mod Rate: 0.05〜10.0 Hz`）。
   - `SHIMMER`: 帰還経路にピッチシフター（`+12` / `+7` / `+19` 半音）を入れた 8 チャンネル FDN。
   - `SPRING`: 4 並列コムフィルタと 4 直列分散性オールパスフィルタに変調を加えたスプリング風リバーブ。
-  - `CONV`: ゼロレイテンシの分割コンボリューション（内蔵 IR 3 種：`Room 0.8 s`、`Plate 1.2 s`、`Hall 2.0 s`、またはユーザー読み込みの WAV / AIFF / FLAC ファイル最大 `2.0 s`、リバース対応）。
+  - `CONV`: ゼロレイテンシの分割コンボリューション（内蔵 IR 3 種：`Room 0.8 s`、`Plate 1.2 s`、`Hall 2.0 s`、またはユーザー読み込みの WAV / AIFF / FLAC ファイル最大 `2.0 s`、リバース対応）。プロジェクト読み込み時に保存されたユーザー IR ファイルが存在しない場合、内蔵 Hall へフォールバックするとともに、欠落したファイル名を画面に表示します。
   - `CHAMBER`: 立ち上がりが密で残響が短めの 8 チャンネル FDN。
   - `ROOM`: 短いディレイ長で構成された小空間向け 8 チャンネル FDN。
 - **帯域別 Decay・Diffusion・テイルモード・Early Reflections**
@@ -27,19 +27,22 @@
   - テイルモード（`NORMAL`, `REVERSE`, `NONLIN`）は先読みを使用せずレイテンシ 0 サンプルでエンベロープ整形を行います。
   - `Early Reflections`（4 タップ `5 / 11 / 19 / 29 ms`、`ER Balance`・`ER Size` 調整可）および `L/R Delay`（右チャンネル Wet のみ `0〜40 ms` 遅延）を備えています。
 - **入力 / Wet EQ とテンポ同期**
-  - 入力段に 2 次バターワース HPF / LPF、Wet 経路に HPF / LPF と `500 Hz` ピーキング EQ（`-24〜+6 dB`）を備えています。
+  - 入力段に 2 次バターワース HPF / LPF、Wet 経路に HPF / LPF とピーキング EQ（`-24〜+6 dB`、周波数 `100〜5000 Hz`、初期値 `500 Hz`）を備えています。
   - `Pre-Delay`（最大 `2000 ms` 同期対応）、`Gate Hold`、および `Decay`（`60 / BPM × 10 秒`、上限 `10.0 秒`）を DAW テンポまたは `Manual BPM`（`20〜300 BPM`）に同期できます。
 - **共通サイドチェインによるゲート・ダッキング・Freeze**
   - ゲート（`-3.0 dB` ヒステリシス、`OPEN / HOLD / SHUT` の 3 状態）とダッキング（`Threshold`, `Ratio`, `Release`、および `Single / 2-Stage` モード）を備えています。
+  - 検出信号は既定では原音（Dry）入力ですが、`Trigger Source` を `External` にすると外部サイドチェイン入力（VST3 の 3/4 チャンネル）から取ります。サイドチェインが接続されていない場合、`External` は原音入力へフォールバックします。
   - `Freeze` はコアへの新規入力を停止し、内部の残響を `Decay 30 秒` 相当で保持します（`CONV` では無効）。
 - **リアルタイム処理と出力保護**
   - ゼロレイテンシ（PDC 0 サンプル）、オーディオスレッドでの動的メモリ確保なし、`5.0 ms` のパラメータスムージング、および出力リミッター（シーリング `-0.2 dBFS`）を備えています。
+  - ホストバイパス時は残響テールを約 `100 ms` かけてフェードアウトしてから内部状態をリセットします。フェード中にバイパスを解除すると、残っていたテールがそのまま続きます。バイパス時はエンベロープスコープの表示も消去されます。
   - アスペクト比固定リサイズ（基準 `720 × 560 px`、最小 `540 × 420 px`、最大 `1440 × 1120 px`）、`160` 点（`1.28 s`）のエンベロープスコープを搭載しています。
 - **表示とフォント**
   - 配色は Light / Orange 固定パレットで、テーマ切替はありません。
   - 組み込みフォントは表示用の Audiowide と数値用の Share Tech Mono です。
 - **A/B 比較スロットと Mix ロック**
   - 2 つの A/B スロットに現在の全パラメータ状態を保存し、切り替えて比較できます。A/B の切り替えはホストへのオートメーション通知を行いません。
+  - A/B スロットの内容と選択中のスロットはプロジェクト保存に含まれ、次回読み込み時に復元されます。A/B を含まない古い保存データは空のスロットとして読み込まれます。
   - Mix ロックはプリセット切替時に Mix 値だけを保持します。
 
 ## 用語説明
@@ -72,7 +75,7 @@
 
 ## パラメータ一覧
 
-すべてのパラメータ（全 47 個）は DAW のオートメーションおよびプロジェクト保存に対応しています。
+すべてのパラメータ（全 49 個）は DAW のオートメーションおよびプロジェクト保存に対応しています。
 
 | パラメータ ID | 表示名 | 範囲 / 選択肢 | 初期値 | 説明 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -105,7 +108,8 @@
 | `decay_sync` | Decay Sync | `Off` / `On` | `Off` | Decay のテンポ同期（`60 / BPM × 10 s`、上限 `10.0 s`） |
 | `wet_hpf` | Wet Low Cut | `20 〜 1000 Hz` | `20 Hz` | Wet 信号専用のハイパスフィルタ |
 | `wet_lpf` | Wet High Cut | `1000 〜 20000 Hz` | `20000 Hz` | Wet 信号専用のローパスフィルタ |
-| `wet_mid` | Wet Mid 500Hz | `-24.0 〜 +6.0 dB` | `0.0 dB` | Wet 信号専用の 500 Hz ピーキング EQ |
+| `wet_mid` | Wet Mid | `-24.0 〜 +6.0 dB` | `0.0 dB` | Wet 信号専用のピーキング EQ（周波数は `wet_mid_freq`） |
+| `wet_mid_freq` | Wet Mid Freq | `100 〜 5000 Hz` | `500 Hz` | Wet Mid ピーキング EQ の周波数（従来の固定 `500 Hz` が初期値） |
 | `er_amount` | Early Refl | `0.0 〜 100.0 %` | `0.0 %` | 初期反射（4 タップ）の混合量 |
 | `freeze` | Freeze | `Off` / `On` | `Off` | コア内の残響テールを保持（`CONV` 除く） |
 | `duck_mode` | Duck Mode | `Single` / `2-Stage` | `Single` | ダッキング段数の選択 |
@@ -123,6 +127,7 @@
 | `mod_rate` | Mod Rate | `0.05 〜 10.0 Hz` | `0.3 Hz` | `MOD` モード専用の LFO 速度 |
 | `diffusion` | Diffusion | `0.0 〜 100.0 %` | `100.0 %` | FDN 行列の拡散度（FDN 系のみ） |
 | `tail_mode` | Tail Mode | `NORMAL`, `REVERSE`, `NONLIN` | `NORMAL` | Wet テイルのエンベロープ整形モード |
+| `trig_source` | Trigger Source | `Internal`, `External` | `Internal` | ゲート／ダッカーの検出信号（`External` はサイドチェイン入力 3/4 チャンネル、未接続時は原音入力へフォールバック） |
 
 ## プリセット一覧
 
@@ -191,7 +196,7 @@ cmake --build build --config Release -- /nr:false /m:1
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`
+- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`
 
 ## 仕様上の補足
 
@@ -203,7 +208,8 @@ SD-Verb/
 │   └── workflows/
 │       └── build.yml
 ├── CMakeLists.txt
-├── LICENSE
+├── LICENSE                  # 本体ソースコード (MIT)
+├── LICENSE-AGPLv3.txt       # JUCE 8 でビルドしたバイナリに適用される AGPLv3 の全文
 ├── README.md
 ├── README.en.md
 ├── Resources/
@@ -224,6 +230,8 @@ SD-Verb/
 
 ## 注意事項
 
+- v1.6.0 でメーカーコードを `Sdau` から `SgDr` へ統一したため、VST3 の UID が変わります。既存のプロジェクトでは旧バージョンとして認識されず、プラグインの挿し直しが必要です。プラグインコード `Sdvb` と Vendor `SD-Audio` は変わりません。
+- 外部サイドチェインは既定で無効（`Trigger Source` の既定は `Internal`）のため、既存のプロジェクトの挙動は変わりません。
 - 本プラグインは生成 AI のサポートを受けて作成されました。個別の環境依存の不具合や機能追加要望には対応できない場合があります。不具合修正等のプルリクエストは受け付けています。
 - 本ソフトウェアの使用によって生じた損害や障害について、作成者は責任を負いません。
 
@@ -231,4 +239,5 @@ SD-Verb/
 
 - **本体ソースコード**: [MIT License](LICENSE)（Copyright (c) 2026 🈂️行）
 - **組み込みフォント** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1（`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`）
-- **JUCE 8**: [JUCE ライセンス条項](https://juce.com/juce-8-licence/) に準拠します。
+- **JUCE 8 でビルドした VST3 バイナリ**: [GNU Affero General Public License v3.0](LICENSE-AGPLv3.txt) の条件が適用されます。JUCE 8 は AGPLv3 / 商用ライセンスの二択で、本プラグインは AGPLv3 のまま配布します。JUCE のライセンス条項は [JUCE ライセンス条項](https://juce.com/juce-8-licence/) も参照してください。
+- なお、ここでのライセンス表記は文言の整理であり、法的助言ではありません。ライセンスの判断が必要な場合は専門家に確認してください。

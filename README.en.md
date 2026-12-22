@@ -7,8 +7,8 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **Format**: VST3 (64-bit)
 - **Supported OS**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.5.9
-- **License**: MIT License (plugin source code)
+- **Version**: 1.6.0
+- **License**: MIT License (plugin source code). The VST3 binary built with JUCE 8 is distributed under the AGPLv3 terms (see "License")
 
 ## Features
 
@@ -19,7 +19,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
   - `MOD`: `DENSE` FDN with an LFO modulating the delay lengths (`Mod Depth`, `Mod Rate: 0.05-10.0 Hz`).
   - `SHIMMER`: 8-channel FDN with a pitch shifter in the feedback path (`+12` / `+7` / `+19` semitones).
   - `SPRING`: Spring-style reverb with 4 parallel comb filters and 4 series dispersive allpass filters, with modulation.
-  - `CONV`: Zero-latency partitioned convolution (3 built-in IRs: `Room 0.8 s`, `Plate 1.2 s`, `Hall 2.0 s`, or a user-loaded WAV / AIFF / FLAC file up to `2.0 s`, with reverse support).
+  - `CONV`: Zero-latency partitioned convolution (3 built-in IRs: `Room 0.8 s`, `Plate 1.2 s`, `Hall 2.0 s`, or a user-loaded WAV / AIFF / FLAC file up to `2.0 s`, with reverse support). If the user IR file saved in a project no longer exists when the project loads, the plugin falls back to the built-in Hall IR and shows the missing file name in the UI.
   - `CHAMBER`: 8-channel FDN with a dense build-up and a shorter tail.
   - `ROOM`: 8-channel FDN with short delay lengths for small spaces.
 - **Band Decay, Diffusion, Tail Mode, Early Reflections**
@@ -27,19 +27,22 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
   - Tail Mode (`NORMAL`, `REVERSE`, `NONLIN`) shapes the envelope with no lookahead and 0 samples of latency.
   - `Early Reflections` (4 taps `5 / 11 / 19 / 29 ms`, with `ER Balance` and `ER Size` adjustment) and `L/R Delay` (delays only the right Wet channel by `0-40 ms`) are included.
 - **Input / Wet EQ and tempo sync**
-  - 2nd-order Butterworth HPF / LPF on the input, and HPF / LPF plus a `500 Hz` peaking EQ (`-24 to +6 dB`) on the Wet path.
+  - 2nd-order Butterworth HPF / LPF on the input, and HPF / LPF plus a peaking EQ (`-24 to +6 dB`, frequency `100-5000 Hz`, default `500 Hz`) on the Wet path.
   - `Pre-Delay` (sync up to `2000 ms`), `Gate Hold`, and `Decay` (`60 / BPM x 10 s`, capped at `10.0 s`) can sync to the DAW tempo or `Manual BPM` (`20-300 BPM`).
 - **Shared sidechain gate, ducking, Freeze**
   - Gate (`-3.0 dB` hysteresis, 3 states `OPEN / HOLD / SHUT`) and ducker (`Threshold`, `Ratio`, `Release`, `Single / 2-Stage` mode).
+  - The detection signal is the dry input by default; setting `Trigger Source` to `External` takes it from the external sidechain input (VST3 channels 3/4). With no sidechain connected, `External` falls back to the dry input.
   - `Freeze` stops new input to the core and holds the reverb already in the core at a `Decay` of 30 s (not applied to `CONV`).
 - **Real-time processing and output protection**
   - Zero latency (0 samples PDC), no dynamic memory allocation on the audio thread, `5.0 ms` parameter smoothing, and an output limiter (ceiling `-0.2 dBFS`).
+  - On host bypass, the reverb tail fades out over about `100 ms` before the internal state is reset. Un-bypassing mid-fade resumes the remaining tail. Bypassing also clears the envelope scope display.
   - Fixed-aspect-ratio resize (base `720 x 560 px`, minimum `540 x 420 px`, maximum `1440 x 1120 px`) and a 160-point (`1.28 s`) envelope scope.
 - **Display and fonts**
   - The color scheme is a fixed Light / Orange palette with no theme switching.
   - The embedded fonts are Audiowide (display) and Share Tech Mono (numeric).
 - **A/B comparison slots and Mix Lock**
   - Two A/B slots store the full current parameter state and switch between them for comparison. A/B switching does not send automation notifications to the host.
+  - The A/B slot contents and the active slot are included in the project save and restored on load. Older saves without A/B data load with empty slots.
   - Mix Lock keeps only the Mix value when switching presets.
 
 ## Glossary
@@ -72,7 +75,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 
 ## Parameters
 
-All 47 parameters support DAW automation and project save.
+All 49 parameters support DAW automation and project save.
 
 | Parameter ID | Name | Range / Options | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -105,7 +108,8 @@ All 47 parameters support DAW automation and project save.
 | `decay_sync` | Decay Sync | `OFF` / `ON` | `OFF` | Decay tempo sync (`60 / BPM x 10 s`, capped at `10.0 s`) |
 | `wet_hpf` | Wet Low Cut | `20 - 1000 Hz` | `20 Hz` | Wet-only high-pass filter |
 | `wet_lpf` | Wet High Cut | `1000 - 20000 Hz` | `20000 Hz` | Wet-only low-pass filter |
-| `wet_mid` | Wet Mid 500Hz | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only 500 Hz peaking EQ |
+| `wet_mid` | Wet Mid | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only peaking EQ (frequency is `wet_mid_freq`) |
+| `wet_mid_freq` | Wet Mid Freq | `100 - 5000 Hz` | `500 Hz` | Wet Mid peaking EQ frequency (the old fixed `500 Hz` is the default) |
 | `er_amount` | Early Refl | `0.0 - 100.0 %` | `0.0 %` | Early reflections (4 taps) mix amount |
 | `freeze` | Freeze | `OFF` / `ON` | `OFF` | Hold the reverb tail in the core (not `CONV`) |
 | `duck_mode` | Duck Mode | `Single` / `2-Stage` | `Single` | Ducking stage selection |
@@ -123,6 +127,7 @@ All 47 parameters support DAW automation and project save.
 | `mod_rate` | Mod Rate | `0.05 - 10.0 Hz` | `0.3 Hz` | LFO rate, `MOD` mode only |
 | `diffusion` | Diffusion | `0.0 - 100.0 %` | `100.0 %` | FDN matrix diffusion (FDN only) |
 | `tail_mode` | Tail Mode | `NORMAL`, `REVERSE`, `NONLIN` | `NORMAL` | Wet tail envelope shaping mode |
+| `trig_source` | Trigger Source | `Internal`, `External` | `Internal` | Gate/ducker detection signal (`External` is sidechain input channels 3/4, falls back to dry input when unconnected) |
 
 ## Factory Presets
 
@@ -191,7 +196,7 @@ The build output is `build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3`.
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`
+- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`
 
 ## Notes on Specifications
 
@@ -203,7 +208,8 @@ SD-Verb/
 │   └── workflows/
 │       └── build.yml
 ├── CMakeLists.txt
-├── LICENSE
+├── LICENSE                  # Plugin source code (MIT)
+├── LICENSE-AGPLv3.txt       # Full AGPLv3 text for the binary built with JUCE 8
 ├── README.md
 ├── README.en.md
 ├── Resources/
@@ -224,6 +230,8 @@ SD-Verb/
 
 ## Notes
 
+- In v1.6.0 the manufacturer code was unified from `Sdau` to `SgDr`, so the VST3 UID changes. Existing projects will not recognise the new build as the old plugin and need it re-inserted. The plugin code `Sdvb` and the vendor `SD-Audio` are unchanged.
+- The external sidechain is disabled by default (`Trigger Source` defaults to `Internal`), so existing projects behave as before.
 - This plugin was created with the support of generative AI. Support for environment-specific issues and feature requests may not be available. Pull requests for bug fixes are welcome.
 - The author is not responsible for any damage or problems arising from the use of this software.
 
@@ -231,4 +239,5 @@ SD-Verb/
 
 - **Plugin source code**: [MIT License](LICENSE) (Copyright (c) 2026 🈂️行)
 - **Embedded fonts** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
-- **JUCE 8**: See the [JUCE license terms](https://juce.com/juce-8-licence/)
+- **VST3 binary built with JUCE 8**: distributed under the [GNU Affero General Public License v3.0](LICENSE-AGPLv3.txt). JUCE 8 is available under AGPLv3 or a commercial license; this plugin is distributed under AGPLv3. See also the [JUCE license terms](https://juce.com/juce-8-licence/).
+- Note that the license wording here is an organization of the wording, not legal advice. Consult a specialist when a license decision is needed.

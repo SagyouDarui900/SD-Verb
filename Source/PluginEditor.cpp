@@ -300,14 +300,24 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " ms"; },
               parseStandardUnitValue);
 
-    // v1.5.0 Tail Mode (column 2, row 4, full-width combo). Reverse and
-    // Nonlin are wet-envelope shapes, not a lookahead: latency stays 0.
+    // v1.5.0 Tail Mode (column 2, row 4, combo: NORMAL / REVERSE / NONLIN)
     addAndMakeVisible(tailModeBox);
     tailModeBox.addItem("TAIL: NORMAL", 1);
     tailModeBox.addItem("TAIL: REVERSE", 2);
     tailModeBox.addItem("TAIL: NONLIN", 3);
     tailModeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         audioProcessor.getAPVTS(), "tail_mode", tailModeBox);
+
+    // Audit fix (P1): gate/ducker trigger source (column 2, row 4,
+    // next to Tail Mode). Internal is the dry input, as before;
+    // External takes the detection signal from the sidechain bus
+    // (channels 3/4). With no sidechain connected, External falls
+    // back to the dry input.
+    addAndMakeVisible(trigSourceBox);
+    trigSourceBox.addItem("TRIG: INT", 1);
+    trigSourceBox.addItem("TRIG: EXT", 2);
+    trigSourceAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "trig_source", trigSourceBox);
 
     // Column 3: TONE & MIX
     addAndMakeVisible(pdlySyncButton);
@@ -395,9 +405,19 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                   return juce::String(static_cast<int>(std::round(v))) + " Hz";
               },
               parseFreqUnitValue);
-    setupKnob(wetMidKnob, "wet_mid", "WET 500 Hz",
+    setupKnob(wetMidKnob, "wet_mid", "WET MID",
               formatDbValue,
               parseStandardUnitValue);
+    // Audit fix (P1): Wet Mid frequency (was a fixed 500 Hz).
+    // Default 500 Hz = the old fixed value.
+    setupKnob(wetMidFreqKnob, "wet_mid_freq", "WET FREQ",
+              [](double v)
+              {
+                  if (v >= 1000.0)
+                      return juce::String(v / 1000.0, 1) + " kHz";
+                  return juce::String(static_cast<int>(std::round(v))) + " Hz";
+              },
+              parseFreqUnitValue);
     setupKnob(erAmountKnob, "er_amount", "EARLY",
               [](double v) { return juce::String(v, 1) + " %"; },
               parseStandardUnitValue);
@@ -449,6 +469,7 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
                       &outGainKnob.slider, &erBalanceKnob.slider,
                       &decayLowKnob.slider, &decayMidKnob.slider, &decayHighKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
+                      &wetMidFreqKnob.slider,
                       &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
         sl->removeMouseListener(this);
@@ -614,6 +635,11 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     else
         lastIrName.clear();
 
+    // Audit fix (P0): the saved user IR file is missing. The paint()
+    // IR line shows the warning instead of the fallback name.
+    lastUserIrMissing = audioProcessor.isUserIrMissing();
+    lastMissingIrPath = audioProcessor.getMissingUserIrPath();
+
     const bool gateOn = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
     gateActiveButton.setButtonText(gateOn ? "GATE ON" : "GATE OFF");
 
@@ -706,6 +732,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
                        &outGainKnob.label, &erBalanceKnob.label,
                        &decayLowKnob.label, &decayMidKnob.label, &decayHighKnob.label,
                        &bpmManualKnob.label, &wetHpfKnob.label, &wetLpfKnob.label, &wetMidKnob.label,
+                       &wetMidFreqKnob.label,
                        &erAmountKnob.label, &lrDelayKnob.label, &erSizeKnob.label })
     {
         lbl->setColour(juce::Label::textColourId, pal.textMain);
@@ -719,6 +746,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
                       &outGainKnob.slider, &erBalanceKnob.slider,
                       &decayLowKnob.slider, &decayMidKnob.slider, &decayHighKnob.slider,
                       &bpmManualKnob.slider, &wetHpfKnob.slider, &wetLpfKnob.slider, &wetMidKnob.slider,
+                      &wetMidFreqKnob.slider,
                       &erAmountKnob.slider, &lrDelayKnob.slider, &erSizeKnob.slider })
     {
         sl->setColour(juce::Slider::textBoxTextColourId, pal.textMain);
@@ -742,6 +770,10 @@ void SDVerbAudioProcessorEditor::applyTheme()
     tailModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     tailModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
     tailModeBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
+    // Audit fix (P1): trigger source combo, same colours
+    trigSourceBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    trigSourceBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    trigSourceBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     repaint();
 }
 
@@ -775,6 +807,12 @@ void SDVerbAudioProcessorEditor::timerCallback()
         updateSidebarReadouts();
         updateVisualizerShape();
     }
+
+    // Audit fix (P0): a project can load while the editor is open
+    // (setStateInformation does not set paramsDirty), so the missing
+    // IR flag is polled here and the sidebar refreshes when it flips.
+    if (audioProcessor.isUserIrMissing() != lastUserIrMissing)
+        updateSidebarReadouts();
 
     const bool silent = audioProcessor.isAudioSilent();
     if (silent)
@@ -1147,12 +1185,28 @@ void SDVerbAudioProcessorEditor::paint(juce::Graphics& g)
     // IR name readout (CONV mode only, single line between HOLD and the GATE badge)
     if (lastAlgoIdx == 6 && lastIrName.isNotEmpty())
     {
-        g.setColour(pal.textMain);
-        g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 10.5f * sc)));
-        g.drawFittedText("IR: " + lastIrName,
-                         juce::Rectangle<int>(juce::roundToInt(ox + 12.0f * sc), juce::roundToInt(oy + 180.0f * sc),
-                                              juce::roundToInt(sbW - 24.0f * sc), juce::roundToInt(15.0f * sc)),
-                         juce::Justification::centredLeft, 1, 0.80f);
+        // Audit fix (P0): when the saved user IR file is missing,
+        // the line names the missing file and the Hall fallback
+        // instead of showing the fallback name alone, so the silent
+        // fallback is visible in the UI.
+        if (lastUserIrMissing)
+        {
+            g.setColour(pal.mainAccent);
+            g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 10.5f * sc)));
+            g.drawFittedText("IR MISSING: " + juce::File(lastMissingIrPath).getFileName() + " - HALL USED",
+                             juce::Rectangle<int>(juce::roundToInt(ox + 12.0f * sc), juce::roundToInt(oy + 180.0f * sc),
+                                                  juce::roundToInt(sbW - 24.0f * sc), juce::roundToInt(15.0f * sc)),
+                             juce::Justification::centredLeft, 1, 0.80f);
+        }
+        else
+        {
+            g.setColour(pal.textMain);
+            g.setFont(lookAndFeel.monoFont(juce::jmax(10.5f, 10.5f * sc)));
+            g.drawFittedText("IR: " + lastIrName,
+                             juce::Rectangle<int>(juce::roundToInt(ox + 12.0f * sc), juce::roundToInt(oy + 180.0f * sc),
+                                                  juce::roundToInt(sbW - 24.0f * sc), juce::roundToInt(15.0f * sc)),
+                             juce::Justification::centredLeft, 1, 0.80f);
+        }
     }
 
     // 3-State Gate Indicator Badge (opaque high contrast)
@@ -1446,11 +1500,18 @@ void SDVerbAudioProcessorEditor::resized()
         placeKnob(duckThreshKnob, row3.removeFromLeft(thirdW));
         placeKnob(duckRatioKnob,  row3.removeFromLeft(thirdW));
         placeKnob(duckReleaseKnob, row3);
-        // Row 4 (v1.5.0): Tail Mode, full-width combo, vertically centred
+        // Row 4 (v1.5.0): Tail Mode combo, vertically centred.
+        // Audit fix (P1): the row is shared with the trigger source
+        // combo (60/40 split; the trigger items are the shorter
+        // texts). At the minimum window size the tail item may
+        // ellipsize; the full text stays readable in the popup.
         auto row4 = col;
         const int comboH = juce::roundToInt(22.0f * scaleY);
         row4.removeFromTop((row4.getHeight() - comboH) / 2);
-        tailModeBox.setBounds(row4.removeFromTop(comboH).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        auto comboRow = row4.removeFromTop(comboH);
+        const int tailW = juce::roundToInt(static_cast<float>(comboRow.getWidth()) * 0.60f);
+        tailModeBox.setBounds(comboRow.removeFromLeft(tailW).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        trigSourceBox.setBounds(comboRow.reduced(juce::roundToInt(2.0f * scaleX), 0));
     }
 
     // Column 3: TONE & MIX (2 toggle buttons + rows of knobs).
@@ -1512,11 +1573,12 @@ void SDVerbAudioProcessorEditor::resized()
         outLimitButton.setBounds(btnRow.reduced(juce::roundToInt(2.0f * scaleX), 0));
         strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
 
-        const int knobW = strip.getWidth() / 7;
+        const int knobW = strip.getWidth() / 8;
         placeKnob(bpmManualKnob, strip.removeFromLeft(knobW));
         placeKnob(wetHpfKnob,    strip.removeFromLeft(knobW));
         placeKnob(wetLpfKnob,    strip.removeFromLeft(knobW));
         placeKnob(wetMidKnob,    strip.removeFromLeft(knobW));
+        placeKnob(wetMidFreqKnob, strip.removeFromLeft(knobW));
         placeKnob(erAmountKnob,  strip.removeFromLeft(knobW));
         placeKnob(lrDelayKnob,   strip.removeFromLeft(knobW));
         placeKnob(erSizeKnob,    strip);

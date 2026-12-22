@@ -361,9 +361,11 @@ private:
 /**
  * v1.3.0 wet-path processors (all allocation-free on the audio thread).
  *
- * WetEq: HPF / LPF / 500 Hz peaking EQ applied to the Wet signal only, so the
- * Dry signal is never coloured. The 500 Hz mid cut follows the wiki
+ * WetEq: HPF / LPF / peaking EQ applied to the Wet signal only, so the
+ * Dry signal is never coloured. The mid cut follows the wiki
  * guideline of cutting the low/mid band (~500 Hz) out of the reverb tail.
+ * The mid frequency is a parameter (wet_mid_freq, default 500 Hz);
+ * the old fixed 500 Hz is the default, so existing presets sound the same.
  *
  * EarlyReflections: four fixed taps (5 / 11 / 19 / 29 ms) mixed into the Wet
  * signal. Amount 0% is a true bypass (no taps, no level change).
@@ -381,6 +383,7 @@ struct WetEq
         lastHpfHz = -1.0f;
         lastLpfHz = -1.0f;
         lastMidDb = -999.0f;
+        lastMidFreqHz = -1.0f;
         reset();
     }
 
@@ -391,11 +394,17 @@ struct WetEq
         midL.reset(); midR.reset();
     }
 
-    void update(float hpfHz, float lpfHz, float midDb) noexcept
+    // midFreqHz defaults to 500 Hz (the old fixed frequency), so
+    // existing callers keep the old sound. The peaking coefficients
+    // are recomputed when either the gain or the frequency changes:
+    // a frequency move while the gain is 0 dB (bypassed) must still
+    // take effect when the gain later moves away from 0 dB.
+    void update(float hpfHz, float lpfHz, float midDb, float midFreqHz = 500.0f) noexcept
     {
         hpfHz = finiteOr(hpfHz, 20.0f);
         lpfHz = finiteOr(lpfHz, 20000.0f);
         midDb = finiteOr(midDb, 0.0f);
+        midFreqHz = std::clamp(finiteOr(midFreqHz, 500.0f), 20.0f, 20000.0f);
         if (std::abs(hpfHz - lastHpfHz) > 0.01f)
         {
             lastHpfHz = hpfHz;
@@ -408,11 +417,12 @@ struct WetEq
             lpfL.setLowPass(sampleRate, lpfHz);
             lpfR.setLowPass(sampleRate, lpfHz);
         }
-        if (std::abs(midDb - lastMidDb) > 0.01f)
+        if (std::abs(midDb - lastMidDb) > 0.01f || std::abs(midFreqHz - lastMidFreqHz) > 0.01f)
         {
             lastMidDb = midDb;
-            midL.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
-            midR.setPeaking(sampleRate, 500.0f, midDb, 1.0f);
+            lastMidFreqHz = midFreqHz;
+            midL.setPeaking(sampleRate, midFreqHz, midDb, 1.0f);
+            midR.setPeaking(sampleRate, midFreqHz, midDb, 1.0f);
         }
         // v1.3.1: at the default (20 Hz HPF / 20 kHz LPF / 0 dB mid) the
         // three filters are a pass-through, so the six biquads per sample
@@ -440,7 +450,7 @@ struct WetEq
 private:
     double sampleRate = 44100.0;
     BiquadFilter hpfL, hpfR, lpfL, lpfR, midL, midR;
-    float lastHpfHz = -1.0f, lastLpfHz = -1.0f, lastMidDb = -999.0f;
+    float lastHpfHz = -1.0f, lastLpfHz = -1.0f, lastMidDb = -999.0f, lastMidFreqHz = -1.0f;
     bool bypass = true;
 };
 

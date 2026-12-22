@@ -175,9 +175,13 @@ private:
     LabeledKnob gateThreshKnob, gateHoldKnob, gateRateKnob, gateRelKnob, duckingKnob;
     // v1.4.0 ducking parameters (row 3, three across)
     LabeledKnob duckThreshKnob, duckRatioKnob, duckReleaseKnob;
-    // v1.5.0 Tail Mode (row 4, full-width combo: NORMAL / REVERSE / NONLIN)
+    // v1.5.0 Tail Mode (row 4, combo: NORMAL / REVERSE / NONLIN)
+    // Audit fix (P1): the row is shared with the trigger source
+    // combo (Internal = dry input, External = sidechain bus 3/4).
     juce::ComboBox tailModeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> tailModeAttachment;
+    juce::ComboBox trigSourceBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> trigSourceAttachment;
 
     // Column 3: TONE & MIX
     juce::TextButton pdlySyncButton   { "PDLY: OFF" };
@@ -194,7 +198,7 @@ private:
     juce::TextButton bpmHostButton   { "BPM: HOST" };
     juce::ComboBox duckModeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> duckModeAttachment;
-    LabeledKnob bpmManualKnob, wetHpfKnob, wetLpfKnob, wetMidKnob, erAmountKnob, lrDelayKnob;
+    LabeledKnob bpmManualKnob, wetHpfKnob, wetLpfKnob, wetMidKnob, wetMidFreqKnob, erAmountKnob, lrDelayKnob;
     // v1.4.0: ER size (bottom strip) and output limiter toggle (button row)
     LabeledKnob erSizeKnob;
     juce::TextButton outLimitButton { "LIMIT: ON" };
@@ -247,6 +251,10 @@ private:
     int lastAlgoIdx = -1;
     juce::String lastIrName;
     bool isSilentIdle = false;
+    // Audit fix (P0): the saved user IR file is missing (see
+    // updateSidebarReadouts / paint). The path is the missing file.
+    bool lastUserIrMissing = false;
+    juce::String lastMissingIrPath;
 
     // Set from parameterChanged() (possibly the audio thread during
     // automation playback), consumed by timerCallback(). Atomic flag

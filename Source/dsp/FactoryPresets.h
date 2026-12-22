@@ -36,7 +36,7 @@ struct FactoryPreset
     bool decaySync;     // Decay follows 60 / BPM * 10 s (capped at 10.0 s)
     float wetHpf;       // 20..1000 Hz (wet-only low cut)
     float wetLpf;       // 1000..20000 Hz (wet-only high cut)
-    float wetMid;       // -24..+6 dB at 500 Hz (wet-only mid cut/boost)
+    float wetMid;       // -24..+6 dB at wetMidFreq (wet-only mid cut/boost)
     float erAmount;     // 0..100 % early reflections
     bool freeze;        // hold the tail (FDN / Schroeder cores; CONV ignores it)
     int duckMode;       // 0 = Single, 1 = 2-Stage
@@ -62,6 +62,11 @@ struct FactoryPreset
     float modRate = 0.3f;       // 0.05..10 Hz MOD LFO rate (0.3 = the old fixed rate)
     float diffusion = 100.0f;   // 0..100 % FDN mixing (100% = the old full Hadamard mixing)
     int tailMode = 0;           // 0 = Normal, 1 = Reverse, 2 = Nonlin
+    // Audit fix (P1, appended with defaults; the 17 initializers
+    // below omit them, so every existing preset keeps the old
+    // behaviour: Wet Mid at 500 Hz, gate/ducker on the dry input)
+    float wetMidFreq = 500.0f;  // 100..5000 Hz Wet Mid peaking frequency (500 = the old fixed value)
+    int trigSource = 0;         // 0 = Internal (dry input), 1 = External (sidechain bus 3/4)
 };
 
 inline constexpr FactoryPreset kFactoryPresets[] = {

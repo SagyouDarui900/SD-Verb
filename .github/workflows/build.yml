@@ -12,6 +12,93 @@ permissions:
   contents: write
 
 jobs:
+  # Audit fix 2026-12-22: Linux CI, mirroring the SD-Voice CI
+  # pattern. The Windows-only CI never built the plugin on Linux,
+  # so Linux-only breakage (missing X11 headers, GCC-only warnings)
+  # was found by hand instead of by CI.
+  build-linux:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install JUCE Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev
+
+      - name: Clone JUCE 8.0.9
+        run: git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  # Audit fix 2026-12-22: ASan/UBSan CI, mirroring the SD-Voice CI
+  # pattern. The timing-sensitive tests (V131PerfTest, ProcessorTest)
+  # are labelled `perf` in CMakeLists.txt and excluded here: they
+  # assert on wall-clock timing / CPU and flake under a sanitizer.
+  # The new V160AuditFixesTest has no timing assertions and runs here.
+  asan-ubsan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install JUCE Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcomposite-dev \
+            libxcursor-dev \
+            libxext-dev \
+            libxinerama-dev \
+            libxrandr-dev \
+            libxrender-dev
+
+      - name: Clone JUCE 8.0.9
+        run: git clone --depth 1 --branch 8.0.9 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Configure CMake
+        run: >
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build-asan -j 1
+
+      - name: Run Tests
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build-asan -C Debug -LE perf --output-on-failure
+
   build-windows:
     runs-on: windows-latest
 
@@ -31,12 +118,44 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build -C Release --output-on-failure
 
+      # Audit fix 2026-12-22: VST3 validation with pluginval
+      # (strictness 5, GUI tests skipped: the runner is headless),
+      # mirroring the SD-Voice CI pattern. A non-zero exit fails the
+      # job; the text logs are uploaded even on failure.
+      # NOTE: --junit-xml does not exist in pluginval 1.0.4 — it was
+      # added in 2.0.0 (pre-release as of 2026-12-22) — so the old
+      # flag was silently ignored and no reports/pluginval.xml was
+      # ever written. Use the 1.x --output-dir log files instead;
+      # switch back to --junit-xml when the pinned pluginval is
+      # upgraded to a final 2.0.0 release.
+      - name: Validate VST3 with pluginval
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path reports
+          $zip = "pluginval_Windows.zip"
+          Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath pluginval -Force
+          $exe = (Get-ChildItem -Path "pluginval" -Recurse -Filter "pluginval.exe" | Select-Object -First 1).FullName
+          if (-not $exe) { throw "pluginval.exe not found in downloaded archive" }
+          $vst3Path = (Get-ChildItem -Path "build" -Recurse -Directory -Filter "SD-Verb.vst3" | Select-Object -First 1).FullName
+          if (-not $vst3Path) { throw "SD-Verb.vst3 not found under build/" }
+          & $exe validate --strictness-level 5 --skip-gui-tests --output-dir reports "$vst3Path"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload pluginval Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SD-Verb-pluginval
+          path: reports/
+
       - name: Package Release Archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item -Path "build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3" -Destination "dist/SD-Verb.vst3" -Recurse
           Copy-Item -Path "LICENSE" -Destination "dist/LICENSE"
+          Copy-Item -Path "LICENSE-AGPLv3.txt" -Destination "dist/LICENSE-AGPLv3.txt"
           Compress-Archive -Path "dist/*" -DestinationPath "SD-Verb-Windows-x64.zip" -Force
 
       - name: Build Windows Installer (Inno Setup)

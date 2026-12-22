@@ -74,9 +74,12 @@ public:
     // reports 0 latency in normal processing too). JUCE's default
     // bypass clears output channels that have no matching input
     // channel, which silences the right channel for mono input;
-    // this override duplicates mono input to both outputs. The
-    // DSP state is reset once when bypass starts (see the .cpp),
-    // so unbypassing never resumes a stale tail.
+    // this override duplicates mono input to both outputs. On
+    // bypass entry the tail fades out over kBypassFadeMs (the wet
+    // tail, scaled by Mix, keeps playing into the dry signal)
+    // and only then is the DSP state reset (see the .cpp), so
+    // unbypassing never resumes a stale tail but the reverb does
+    // not cut dead the moment bypass is engaged.
     void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -137,6 +140,13 @@ public:
     // another thread.
     bool hasUserIr() const;
     juce::String getUserIrPath() const;
+    // Audit fix (P0): true when a saved project named a user IR file
+    // that no longer exists at load time, so the plugin fell back to
+    // the built-in Hall IR. The editor shows the missing path; the
+    // flag clears when a user IR loads successfully or a state with
+    // no user IR path is restored.
+    bool isUserIrMissing() const noexcept { return userIrMissingAtomic.load(std::memory_order_relaxed); }
+    juce::String getMissingUserIrPath() const;
     // Display name for the current IR ("Room 0.8s", "Hall 2.0s", or the file name)
     juce::String getCurrentIrDisplayName() const;
     // Rebuilds the convolution IR from the current parameters right now
@@ -154,6 +164,12 @@ public:
     // convolution CPU for tail energy that is already below the audible
     // range after the Decay fade.
     static constexpr double kMaxUserIrSeconds = 2.0;
+    // State schema version (audit fix P1, same pattern as SD-Voice):
+    // 2 = the saved state carries the A/B slots (ABSlotA / ABSlotB
+    // child elements) and the active slot (abActiveSlot attribute).
+    // States without the attribute are version 1: they load with
+    // empty A/B slots, as before.
+    static constexpr int kStateSchemaVersion = 2;
     // v1.3.1: Freeze tail exhaustion (see the .cpp): true once the frozen
     // tail has fallen below -90 dBFS for 0.5 s, so the core can be skipped.
     bool isFreezeTailExhausted() const noexcept { return freezeExhausted; }
@@ -171,10 +187,14 @@ private:
     // convolution path. Output gain / limiter are NOT done here: they
     // run in applyOutputStage() as a separate pass over the finished
     // block, so this inlined hot loop keeps its v1.3.2 shape and speed.
+    // detL/detR is the gate/ducker detection signal: normally the dry
+    // input, or the external sidechain bus (channels 3/4) when
+    // trig_source is External and the host connected that bus.
     inline sdverb::GateDucker::ProcessResult processPostCore(
         float dryL, float dryR, float wetL, float wetR,
         bool gateEnabled, float gateThresh, int holdSamples, float gateRelMs, float duckAmt,
         float width, float mix, bool isPlaying, float& outL, float& outR,
+        float detL, float detR,
         int duckMode = 0, float lrDelayMs = 0.0f,
         float duckThreshDb = -36.0f, float duckRatio = 1.0f,
         float duckReleaseMs = 80.0f);
@@ -188,9 +208,26 @@ private:
 
     // Resets every piece of DSP state (reverb core, convolution,
     // gate/ducker, wet path, limiter, tail modes, freeze). Called
-    // once on the transition into host bypass; plain member
-    // writes and buffer fills only, so it is audio-thread safe.
+    // once the bypass fade-out has finished (and never during normal
+    // processing); plain member writes and buffer fills only, so it
+    // is audio-thread safe. Also clears the scope FIFO, so the GUI
+    // envelope display blanks on bypass instead of holding the last
+    // pre-bypass points (audit fix P2).
     void resetDspState();
+
+    // Host-bypass tail fade-out (audit fix P1): runs the reverb core
+    // with zero input over the bypassed block and adds the fading wet
+    // tail (scaled by Mix) to the dry pass-through. Called from
+    // processBlockBypassed() while bypassFadeRemaining > 0; processes
+    // at most bypassFadeRemaining samples of this block and returns
+    // how many samples were faded (the rest of the block stays dry).
+    // The FDN/Schroeder cores run through reverbEngine directly and
+    // CONV runs the convolver on zero input, both with the current
+    // parameter values; gate/ducker, width and the output stage are
+    // not applied to the fading tail (the tail is the raw wet signal
+    // at the Mix level heard before bypass). Tail modes are not
+    // applied either (their envelope follows live dry input).
+    int processBypassFade(juce::AudioBuffer<float>& buffer, int numSamples);
 
     // Timer: rebuilds the convolution IR when a relevant parameter changed
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source).
@@ -256,10 +293,15 @@ private:
     std::atomic<float>* wetHpfParam      = nullptr;
     std::atomic<float>* wetLpfParam      = nullptr;
     std::atomic<float>* wetMidParam      = nullptr;
+    std::atomic<float>* wetMidFreqParam  = nullptr;
     std::atomic<float>* erAmountParam    = nullptr;
     std::atomic<float>* freezeParam      = nullptr;
     std::atomic<float>* duckModeParam    = nullptr;
     std::atomic<float>* lrDelayParam     = nullptr;
+    // Audit fix (P1): gate/ducker trigger source (0 = Internal dry
+    // input, 1 = External sidechain bus, channels 3/4). Appended at
+    // the end of the layout; existing parameter order is unchanged.
+    std::atomic<float>* trigSourceParam  = nullptr;
 
     // 5.0 ms SmoothedValues for continuous parameters
     juce::SmoothedValue<float> sizeSmooth;
@@ -285,6 +327,7 @@ private:
     juce::SmoothedValue<float> wetHpfSmooth;
     juce::SmoothedValue<float> wetLpfSmooth;
     juce::SmoothedValue<float> wetMidSmooth;
+    juce::SmoothedValue<float> wetMidFreqSmooth;
     juce::SmoothedValue<float> erAmountSmooth;
     juce::SmoothedValue<float> lrDelaySmooth;
     juce::SmoothedValue<float> outGainSmooth;
@@ -323,6 +366,12 @@ private:
     juce::AudioBuffer<float> irSourceBuffer;
     double irSourceSampleRate = 44100.0;
     juce::String userIrPath;
+    // Audit fix (P0): path of the saved user IR file that was missing
+    // at load time (irLock-guarded, like userIrPath). Empty when no
+    // file is missing; userIrMissingAtomic mirrors whether it is set,
+    // so the editor can poll it without taking the lock.
+    juce::String missingIrPath;
+    std::atomic<bool> userIrMissingAtomic { false };
     std::atomic<int> irSourceGeneration { 0 };
 
     // Last values the convolution IR was built from (timer no-op check)
@@ -346,9 +395,24 @@ private:
 
     // Host-bypass transition tracking: true between the first
     // processBlockBypassed() call and the next processBlock()
-    // call. The DSP state reset runs once, on entry, not per
-    // bypassed block.
+    // call. The DSP state reset runs once the bypass fade-out has
+    // finished, not on entry (see processBlockBypassed()).
     bool wasBypassed = false;
+
+    // Host-bypass tail fade-out (audit fix P1): samples left in the
+    // fade (kBypassFadeMs at the sample rate) and the total fade
+    // length, for the linear fade gain. Set on bypass entry,
+    // counted down by processBypassFade(), cleared by
+    // resetDspState() and by processBlock() (un-bypass mid-fade
+    // resumes the live tail, so no fade state may leak into
+    // normal processing).
+    static constexpr int kBypassFadeMs = 100;
+    int bypassFadeRemaining = 0;
+    int bypassFadeTotal = 1;
+    // True after prepareToPlay() until releaseResources(): the
+    // delay lines are allocated and a fade has a tail to play.
+    // A bypass before any prepareToPlay() resets at once instead.
+    bool dspPrepared = false;
 
     // Downsampling & GUI state communication
     sdverb::ScopeFifo scopeFifo;

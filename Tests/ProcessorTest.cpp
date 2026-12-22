@@ -2126,7 +2126,10 @@ void testHostBypass()
         CHECK(energyR > 1.0e-6);
     }
 
-    // State reset on bypass entry: the tail must not resume
+    // State reset after the bypass fade: the tail fades out over
+    // ~100 ms of bypassed blocks instead of cutting dead on entry,
+    // and only then is the state reset, so the tail must not resume
+    // after the fade has finished.
     {
         auto tailEnergy = [&](bool bypassMid)
         {
@@ -2152,13 +2155,23 @@ void testHostBypass()
             }
             if (bypassMid)
             {
+                // The first bypassed block carries the fading tail
+                // (dry input is silence, so the output is the tail
+                // itself): it must be present, not cut dead.
                 buf.clear();
                 proc.processBlockBypassed(buf, midi);
                 float maxAbs = 0.0f;
                 for (int ch = 0; ch < 2; ++ch)
                     for (int n = 0; n < 512; ++n)
                         maxAbs = std::max(maxAbs, std::abs(buf.getSample(ch, n)));
-                CHECK(maxAbs < 1.0e-12f);
+                CHECK(maxAbs > 1.0e-4f);
+                // Bypass for the rest of the fade (150 ms total), so
+                // the state reset has run before resuming.
+                for (int s = 512; s < static_cast<int>(0.15 * kSampleRate); s += 512)
+                {
+                    buf.clear();
+                    proc.processBlockBypassed(buf, midi);
+                }
             }
             double energy = 0.0;
             for (int s = 0; s < static_cast<int>(0.5 * kSampleRate); s += 512)
@@ -2202,7 +2215,7 @@ void testHostBypass()
         CHECK(energy > 1.0e-4);
     }
 
-    std::cout << "  [OK] host bypass: stereo exact, mono duplicated, state reset on entry\n";
+    std::cout << "  [OK] host bypass: stereo exact, mono duplicated, tail fades out then state resets\n";
 }
 
 // Extreme finite input (3e38 impulse) must not NaN the output:
