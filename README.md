@@ -7,7 +7,7 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (x64)
 - **フレームワーク**: JUCE 8 (C++20)
-- **バージョン**: 1.6.0
+- **バージョン**: 1.6.1
 - **ライセンス**: MIT License（本体ソースコード）。JUCE 8 でビルドした VST3 バイナリには AGPLv3 の条件が適用されます（「ライセンス」を参照）
 
 ## 主な機能
@@ -217,13 +217,16 @@ SD-Verb/
 ├── Source/
 │   ├── PluginEditor.*       # GUI エディタ
 │   ├── PluginProcessor.*    # オーディオプロセッサ・APVTS
+│   ├── StrictParse.h        # ロケール非依存の厳密な数値パース
 │   ├── dsp/
 │   │   ├── FactoryPresets.h
 │   │   ├── FdnReverb.h
 │   │   ├── GateDucker.h
-│   │   └── RateTables.h
+│   │   ├── RateTables.h
+│   │   └── Sanitize.h
 │   └── ui/
 │       ├── RetroLookAndFeel.h
+│       ├── SDCommonUI.h
 │       └── VerbVisualizer.h
 └── Tests/                   # 単体・統合テスト群
 ```

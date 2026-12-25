@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "StrictParse.h"
 #include "dsp/FactoryPresets.h"
 #include "dsp/RateTables.h"
 
@@ -738,17 +739,19 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     if (numOutputChannels < 2 || numMainInputChannels < 1 || numSamples == 0)
         return;
 
-    // Audit fix (P1): external trigger from the sidechain bus
-    // (channels 3/4). With no sidechain connected, External falls
-    // back to the dry input, so the parameter alone never silences
-    // the gate/ducker.
+    // Audit fix (P1): external trigger from the sidechain bus via
+    // getBusBuffer so both mono-main + stereo-SC (total 3 ch) and
+    // stereo-main + stereo-SC (total 4 ch) read the exact sidechain
+    // channels. With no sidechain connected, External falls back to
+    // the dry input, so the parameter alone never silences the gate.
     const bool trigExternal = (trigSourceParam != nullptr) && (trigSourceParam->load() >= 0.5f);
-    const bool sidechainConnected = getBusCount(true) > 1
-        && getChannelCountOfBus(true, 1) >= 2
-        && buffer.getNumChannels() >= 4;
+    const auto sidechainBus = (getBusCount(true) > 1 && getChannelCountOfBus(true, 1) >= 2)
+        ? getBusBuffer(buffer, true, 1)
+        : juce::AudioBuffer<float>();
+    const bool sidechainConnected = (sidechainBus.getNumChannels() >= 2 && sidechainBus.getNumSamples() >= numSamples);
     const bool useExtTrig = trigExternal && sidechainConnected;
-    const float* trigL = useExtTrig ? buffer.getReadPointer(2) : nullptr;
-    const float* trigR = useExtTrig ? buffer.getReadPointer(3) : nullptr;
+    const float* trigL = useExtTrig ? sidechainBus.getReadPointer(0) : nullptr;
+    const float* trigR = useExtTrig ? sidechainBus.getReadPointer(1) : nullptr;
 
     // Algorithm selection (auto-flushes buffers on change)
     const int algoIdx = static_cast<int>(algoParam->load());
@@ -1177,7 +1180,10 @@ void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     juce::ScopedNoDenormals noDenormals;
 
     const int numSamples = buffer.getNumSamples();
-    const int numInputChannels = getTotalNumInputChannels();
+    // Use the main input bus channel count (not total, which also
+    // includes the sidechain bus when enabled) so mono main + stereo
+    // sidechain duplicates ch 0 to R instead of leaking sidechain L.
+    const int numInputChannels = getChannelCountOfBus(true, 0);
     const int numOutputChannels = getTotalNumOutputChannels();
     if (numSamples == 0 || numOutputChannels < 1)
         return;
@@ -1303,6 +1309,11 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
     float* outL = buffer.getWritePointer(0);
     float* outR = buffer.getWritePointer(1);
 
+    // Wet EQ params are block-constant during bypass fade; hoist
+    // coefficient updates outside both per-sample loops.
+    wetEq.update(wetHpfHz, wetLpfHz, wetMidDb, wetMidFreqHz);
+    const bool wetEqActive = !wetEq.isBypassed();
+
     if (!isConv)
     {
         for (int i = 0; i < fadeSamples; ++i)
@@ -1313,8 +1324,7 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
             reverbEngine.processSample(0.0f, 0.0f, predelayMs, sizePct, coreDecay, dampingPct,
                                        lofi, wetL, wetR, modDepthPct, shimAmountPct, shimRatio,
                                        modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult);
-            wetEq.update(wetHpfHz, wetLpfHz, wetMidDb, wetMidFreqHz);
-            if (!wetEq.isBypassed())
+            if (wetEqActive)
                 wetEq.processSample(wetL, wetR, wetL, wetR);
             outL[i] += wetL * fadeGain * mixLevel;
             outR[i] += wetR * fadeGain * mixLevel;
@@ -1353,8 +1363,7 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
                 float wetL = convOutBuffer.getSample(0, i);
                 float wetR = convOutBuffer.getSample(1, i);
                 convWetPost.processSample(wetL, wetR, dampAlpha, lofi, wetL, wetR);
-                wetEq.update(wetHpfHz, wetLpfHz, wetMidDb, wetMidFreqHz);
-                if (!wetEq.isBypassed())
+                if (wetEqActive)
                     wetEq.processSample(wetL, wetR, wetL, wetR);
                 outL[idx] += wetL * fadeGain * mixLevel;
                 outR[idx] += wetR * fadeGain * mixLevel;
@@ -1415,7 +1424,7 @@ int SDVerbAudioProcessor::getCurrentProgram()
     return juce::jlimit(0, kNumFactoryPresets - 1, currentProgramAtomic.load(std::memory_order_relaxed));
 }
 
-void SDVerbAudioProcessor::setCurrentProgram(int index)
+void SDVerbAudioProcessor::applyProgramInternal(int index, bool preserveMix)
 {
     const int idx = juce::jlimit(0, kNumFactoryPresets - 1, index);
     currentProgramAtomic.store(idx, std::memory_order_relaxed);
@@ -1424,7 +1433,11 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     auto setParamValue = [this](const char* id, float plainValue)
     {
         if (auto* param = apvts.getParameter(id))
+        {
+            param->beginChangeGesture();
             param->setValueNotifyingHost(param->convertTo0to1(plainValue));
+            param->endChangeGesture();
+        }
     };
 
     setParamValue("algo",         static_cast<float>(p.algo));
@@ -1445,7 +1458,8 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("duck_amount",  p.duckAmount);
     setParamValue("lofi_enabled", p.lofiEnabled ? 1.0f : 0.0f);
     setParamValue("width",        p.width);
-    setParamValue("mix",          p.mix);
+    if (!preserveMix)
+        setParamValue("mix",      p.mix);
     setParamValue("mod_depth",    p.modDepth);
     setParamValue("shim_amount",  p.shimAmount);
     setParamValue("shim_interval", static_cast<float>(p.shimInterval));
@@ -1478,19 +1492,26 @@ void SDVerbAudioProcessor::setCurrentProgram(int index)
     setParamValue("trig_source",  static_cast<float>(p.trigSource));
 }
 
+void SDVerbAudioProcessor::setCurrentProgram(int index)
+{
+    applyProgramInternal(index, false);
+}
+
 // --- v1.4.0: A/B slots and Mix lock ---
 void SDVerbAudioProcessor::storeAbSlot(int slot)
 {
     auto state = apvts.copyState();
+    const juce::ScopedLock lock(abLock);
     if (slot == 0)
         abSlotA = state;
     else
         abSlotB = state;
-    abActiveSlot = juce::jlimit(0, 1, slot);
+    abActiveSlot.store(juce::jlimit(0, 1, slot), std::memory_order_relaxed);
 }
 
 bool SDVerbAudioProcessor::hasAbSlot(int slot) const noexcept
 {
+    const juce::ScopedLock lock(abLock);
     const auto& tree = (slot == 0) ? abSlotA : abSlotB;
     return tree.isValid() && tree.hasType(apvts.state.getType());
 }
@@ -1498,40 +1519,115 @@ bool SDVerbAudioProcessor::hasAbSlot(int slot) const noexcept
 void SDVerbAudioProcessor::recallAbSlot(int slot)
 {
     const int s = juce::jlimit(0, 1, slot);
-    if (!hasAbSlot(s))
+    juce::ValueTree snapshot;
     {
-        // First click on a never-stored slot (both slots start
-        // uninitialised): seed it with the current state and switch
-        // to it. Returning early here left abActiveSlot on the other
-        // slot, so the editor's timer immediately forced the button
-        // display back and the click appeared to do nothing. Seeding
-        // makes the first A/B switch a no-op sound-wise; edits made
-        // afterwards belong to the newly selected slot, which is the
-        // usual A/B workflow.
+        const juce::ScopedLock lock(abLock);
+        const auto& tree = (s == 0) ? abSlotA : abSlotB;
+        if (tree.isValid() && tree.hasType(apvts.state.getType()))
+            snapshot = tree.createCopy();
+    }
+    if (!snapshot.isValid())
+    {
+        // First click on a never-stored slot: seed it with the current
+        // state and switch to it so the click takes effect immediately.
         storeAbSlot(s);
         return;
     }
-    const float lockedMix = getMixLock() ? mixParam->load() : 0.0f;
-    apvts.replaceState((s == 0) ? abSlotA : abSlotB);
-    if (getMixLock())
+    const bool lockMix = getMixLock();
+    const float lockedMix = lockMix ? mixParam->load() : 0.0f;
+    // Pass a copy so subsequent edits to apvts.state never mutate the
+    // stored snapshot in place (ValueTree assignment shares reference).
+    apvts.replaceState(snapshot);
+    if (lockMix)
     {
         if (auto* param = apvts.getParameter("mix"))
+        {
+            param->beginChangeGesture();
             param->setValueNotifyingHost(param->convertTo0to1(lockedMix));
+            param->endChangeGesture();
+        }
     }
-    abActiveSlot = s;
+    abActiveSlot.store(s, std::memory_order_relaxed);
 }
 
 void SDVerbAudioProcessor::applyProgramWithMixLock(int index)
 {
-    if (!getMixLock())
-    {
-        setCurrentProgram(index);
+    applyProgramInternal(index, getMixLock());
+}
+
+void SDVerbAudioProcessor::sanitizeSlotStateTree(juce::ValueTree& tree, bool stripAbHolders) const
+{
+    if (!tree.isValid())
         return;
+
+    if (stripAbHolders)
+    {
+        for (const char* childName : { "ABSlotA", "ABSlotB" })
+        {
+            while (true)
+            {
+                auto child = tree.getChildWithName(childName);
+                if (!child.isValid())
+                    break;
+                tree.removeChild(child, nullptr);
+            }
+        }
+        tree.removeProperty("schemaVersion", nullptr);
+        tree.removeProperty("abActiveSlot", nullptr);
     }
-    const float lockedMix = mixParam->load();
-    setCurrentProgram(index);
-    if (auto* param = apvts.getParameter("mix"))
-        param->setValueNotifyingHost(param->convertTo0to1(lockedMix));
+
+    const juce::Identifier paramTag("PARAM");
+    const juce::Identifier idAttr("id");
+    const juce::Identifier valueAttr("value");
+
+    juce::StringArray seenIds;
+    for (int i = tree.getNumChildren() - 1; i >= 0; --i)
+    {
+        auto child = tree.getChild(i);
+        if (!child.hasType(paramTag))
+            continue;
+
+        const juce::String paramId = child.getProperty(idAttr).toString();
+        if (paramId.isEmpty() || seenIds.contains(paramId))
+        {
+            tree.removeChild(i, nullptr);
+            continue;
+        }
+        seenIds.add(paramId);
+
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(paramId));
+        if (ranged == nullptr)
+            continue;
+
+        const auto& range = ranged->getNormalisableRange();
+        const float defPlain = range.convertFrom0to1(ranged->getDefaultValue());
+        const juce::var rawVal = child.getProperty(valueAttr);
+        double parsed = static_cast<double>(defPlain);
+        bool valid = false;
+
+        if (rawVal.isString())
+        {
+            if (auto v = sdverb::tryParseDouble(rawVal.toString().toStdString()))
+            {
+                parsed = *v;
+                valid = true;
+            }
+        }
+        else if (rawVal.isDouble() || rawVal.isInt() || rawVal.isInt64() || rawVal.isBool())
+        {
+            const double v = static_cast<double>(rawVal);
+            if (std::isfinite(v))
+            {
+                parsed = v;
+                valid = true;
+            }
+        }
+
+        const float sanitizedPlain = valid
+            ? range.snapToLegalValue(range.getRange().clipValue(static_cast<float>(parsed)))
+            : defPlain;
+        child.setProperty(valueAttr, static_cast<double>(sanitizedPlain), nullptr);
+    }
 }
 
 const juce::String SDVerbAudioProcessor::getProgramName(int index)
@@ -1562,21 +1658,31 @@ void SDVerbAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         // copied tree are removed first, so a state can never carry
         // two copies of a slot.
         xml->setAttribute("schemaVersion", kStateSchemaVersion);
-        xml->setAttribute("abActiveSlot", abActiveSlot);
-        if (auto* staleA = xml->getChildByName("ABSlotA"))
+        xml->setAttribute("abActiveSlot", abActiveSlot.load(std::memory_order_relaxed));
+        while (auto* staleA = xml->getChildByName("ABSlotA"))
             xml->removeChildElement(staleA, true);
-        if (auto* staleB = xml->getChildByName("ABSlotB"))
+        while (auto* staleB = xml->getChildByName("ABSlotB"))
             xml->removeChildElement(staleB, true);
-        if (hasAbSlot(0))
+        juce::ValueTree copyA, copyB;
+        {
+            const juce::ScopedLock lock(abLock);
+            if (abSlotA.isValid() && abSlotA.hasType(apvts.state.getType()))
+                copyA = abSlotA.createCopy();
+            if (abSlotB.isValid() && abSlotB.hasType(apvts.state.getType()))
+                copyB = abSlotB.createCopy();
+        }
+        if (copyA.isValid())
         {
             auto* holderA = new juce::XmlElement("ABSlotA");
-            holderA->addChildElement(abSlotA.createXml().release());
+            if (auto slotXml = copyA.createXml())
+                holderA->addChildElement(slotXml.release());
             xml->addChildElement(holderA);
         }
-        if (hasAbSlot(1))
+        if (copyB.isValid())
         {
             auto* holderB = new juce::XmlElement("ABSlotB");
-            holderB->addChildElement(abSlotB.createXml().release());
+            if (auto slotXml = copyB.createXml())
+                holderB->addChildElement(slotXml.release());
             xml->addChildElement(holderB);
         }
         {
@@ -1611,45 +1717,54 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         juce::ValueTree restoredA, restoredB;
         if (schemaVersion >= kStateSchemaVersion)
         {
-            if (auto* holderA = xmlState->getChildByName("ABSlotA"))
+            while (auto* holderA = xmlState->getChildByName("ABSlotA"))
             {
-                if (holderA->getNumChildElements() > 0)
+                if (!restoredA.isValid() && holderA->getNumChildElements() > 0)
                     restoredA = juce::ValueTree::fromXml(*holderA->getChildElement(0));
                 xmlState->removeChildElement(holderA, true);
             }
-            if (auto* holderB = xmlState->getChildByName("ABSlotB"))
+            while (auto* holderB = xmlState->getChildByName("ABSlotB"))
             {
-                if (holderB->getNumChildElements() > 0)
+                if (!restoredB.isValid() && holderB->getNumChildElements() > 0)
                     restoredB = juce::ValueTree::fromXml(*holderB->getChildElement(0));
                 xmlState->removeChildElement(holderB, true);
             }
         }
         else
         {
-            // Version 1 state: drop any stray holders without reading
-            // them, so an unknown future field can never leak into
-            // the APVTS tree.
-            if (auto* holderA = xmlState->getChildByName("ABSlotA"))
+            while (auto* holderA = xmlState->getChildByName("ABSlotA"))
                 xmlState->removeChildElement(holderA, true);
-            if (auto* holderB = xmlState->getChildByName("ABSlotB"))
+            while (auto* holderB = xmlState->getChildByName("ABSlotB"))
                 xmlState->removeChildElement(holderB, true);
         }
 
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
+        juce::ValueTree mainTree = juce::ValueTree::fromXml(*xmlState);
+        sanitizeSlotStateTree(mainTree, false);
+        apvts.replaceState(mainTree);
 
-        // A/B restore. A slot tree of the wrong type is treated as
-        // never-stored. With no A/B data (v1 state) both slots stay
-        // empty and the active slot is A; the first recall seeds the
-        // slot from the current parameters, as before. If the saved
-        // active slot has no data but the other one does, the active
-        // slot follows the data instead of pointing at an empty slot.
-        abSlotA = (restoredA.isValid() && restoredA.hasType(apvts.state.getType())) ? restoredA : juce::ValueTree();
-        abSlotB = (restoredB.isValid() && restoredB.hasType(apvts.state.getType())) ? restoredB : juce::ValueTree();
-        abActiveSlot = restoredActiveSlot;
-        if (!hasAbSlot(0) && !hasAbSlot(1))
-            abActiveSlot = 0;
-        else if (!hasAbSlot(abActiveSlot))
-            abActiveSlot = 1 - abActiveSlot;
+        // Sanitize restored A/B snapshots and update under abLock.
+        const auto stateType = apvts.state.getType();
+        if (restoredA.isValid() && restoredA.hasType(stateType))
+            sanitizeSlotStateTree(restoredA, true);
+        else
+            restoredA = juce::ValueTree();
+        if (restoredB.isValid() && restoredB.hasType(stateType))
+            sanitizeSlotStateTree(restoredB, true);
+        else
+            restoredB = juce::ValueTree();
+        {
+            const juce::ScopedLock lock(abLock);
+            abSlotA = restoredA;
+            abSlotB = restoredB;
+            const bool hasA = abSlotA.isValid();
+            const bool hasB = abSlotB.isValid();
+            int active = restoredActiveSlot;
+            if (!hasA && !hasB)
+                active = 0;
+            else if ((active == 0 && !hasA) || (active == 1 && !hasB))
+                active = 1 - active;
+            abActiveSlot.store(active, std::memory_order_relaxed);
+        }
 
         // v1.4.0: states saved before the new parameters existed have
         // no entry for them. Reset those to their defaults (setValue,
@@ -1714,13 +1829,22 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             if (irFile.existsAsFile())
             {
                 // v1.3.2 (L4 fix): restore path must not notify the host
-                loadUserIrFile(irFile, false);
-                // The file exists, so nothing is missing (a successful
-                // load clears the flag too; this covers a load that
-                // failed on an existing but unreadable file).
-                const juce::ScopedLock lock(irLock);
-                missingIrPath.clear();
-                userIrMissingAtomic.store(false, std::memory_order_relaxed);
+                if (!loadUserIrFile(irFile, false))
+                {
+                    // File exists but failed to decode (e.g. corrupt WAV):
+                    // clear any stale user IR, raise the missing/unreadable
+                    // flag, and fall back to Hall silently.
+                    {
+                        const juce::ScopedLock lock(irLock);
+                        irSourceBuffer = juce::AudioBuffer<float>();
+                        userIrPath.clear();
+                        missingIrPath = savedIrPath;
+                        userIrMissingAtomic.store(true, std::memory_order_relaxed);
+                        irSourceGeneration.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (auto* param = apvts.getParameter("ir_select"))
+                        param->setValue(param->convertTo0to1(2.0f)); // Hall
+                }
             }
             else
             {
@@ -1771,7 +1895,10 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     const int irSelect = juce::jlimit(0, 3, static_cast<int>(irSelectParam->load()));
     const bool irReverse = irReverseParam->load() >= 0.5f;
     const float sizePct = sizeParam->load();
-    const float decaySec = decayParam->load();
+    const bool decaySyncOn = (decaySyncParam != nullptr) && (decaySyncParam->load() >= 0.5f);
+    const float decaySec = decaySyncOn
+        ? sdverb::decaySyncSeconds(lastBpmAtomic.load(std::memory_order_relaxed))
+        : decayParam->load();
     const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
 
     // Snapshot phase under irLock: the no-op check and the source

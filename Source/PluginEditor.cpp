@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "StrictParse.h"
 #include "dsp/RateTables.h"
 #include <cmath>
 
@@ -43,18 +44,21 @@ juce::String formatDbValue(double v)
     return juce::String(v, 1) + " dB";
 }
 
-double parseStandardUnitValue(const juce::String& text)
+std::function<double(const juce::String&)> makeStrictStandardParser(juce::Slider& slider, const char* suffix)
 {
-    return text.trim().getDoubleValue();
+    const std::string sfx(suffix);
+    return [&slider, sfx](const juce::String& text) -> double
+    {
+        return sdverb::parseStandardValue(text.toStdString(), sfx, slider.getValue());
+    };
 }
 
-double parseFreqUnitValue(const juce::String& text)
+std::function<double(const juce::String&)> makeStrictFreqParser(juce::Slider& slider)
 {
-    const auto trimmed = text.trim();
-    const double val = trimmed.getDoubleValue();
-    if (trimmed.containsIgnoreCase("k"))
-        return val * 1000.0;
-    return val;
+    return [&slider](const juce::String& text) -> double
+    {
+        return sdverb::parseFreqValue(text.toStdString(), slider.getValue());
+    };
 }
 } // namespace
 
@@ -65,7 +69,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 {
     setLookAndFeel(&lookAndFeel);
 
-    // Aspect-ratio locked resizing (540x353 .. 1440x940)
+    // Aspect-ratio locked resizing (540x420 .. 1440x1120)
     setResizable(true, true);
     if (auto* boundsConstrainer = getConstrainer())
     {
@@ -96,24 +100,40 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         }
     };
 
-    // v1.4.0: A/B slots (SD-Blast pattern: recalling A first saves the
-    // current state into B, and vice versa) and Mix lock.
+    // v1.4.0: A/B slots (SD-Blast pattern: recalling the other slot
+    // first saves the current state into the active slot) and Mix lock.
+    abAButton.setRadioGroupId(1001, juce::dontSendNotification);
     abAButton.setToggleState(true, juce::dontSendNotification);
     abAButton.setClickingTogglesState(true);
     abAButton.onClick = [this]
     {
+        if (audioProcessor.getAbActiveSlot() == 0)
+        {
+            abAButton.setToggleState(true, juce::dontSendNotification);
+            return;
+        }
         audioProcessor.storeAbSlot(1);
         audioProcessor.recallAbSlot(0);
         lastAbSlot = 0;
+        abAButton.setToggleState(true, juce::dontSendNotification);
+        abBButton.setToggleState(false, juce::dontSendNotification);
     };
     addAndMakeVisible(abAButton);
 
+    abBButton.setRadioGroupId(1001, juce::dontSendNotification);
     abBButton.setClickingTogglesState(true);
     abBButton.onClick = [this]
     {
+        if (audioProcessor.getAbActiveSlot() == 1)
+        {
+            abBButton.setToggleState(true, juce::dontSendNotification);
+            return;
+        }
         audioProcessor.storeAbSlot(0);
         audioProcessor.recallAbSlot(1);
         lastAbSlot = 1;
+        abAButton.setToggleState(false, juce::dontSendNotification);
+        abBButton.setToggleState(true, juce::dontSendNotification);
     };
     addAndMakeVisible(abBButton);
 
@@ -137,13 +157,13 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 
     setupKnob(sizeKnob, "size", "SIZE",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(sizeKnob.slider, "%"));
     setupKnob(decayKnob, "decay", "DECAY",
               [](double v) { return juce::String(v, 2) + " s"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(decayKnob.slider, "s"));
     setupKnob(predelayKnob, "predelay", "PRE-DLY",
               [](double v) { return juce::String(v, 1) + " ms"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(predelayKnob.slider, "ms"));
     setupKnob(predelayRateKnob, "pdly_rate", "PD-RATE",
               [](double v)
               {
@@ -151,7 +171,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                   const int idx = juce::jlimit(0, 9, static_cast<int>(std::round(v)));
                   return juce::String(kPdlyRates[idx]);
               },
-              [](const juce::String& text) -> double
+              [this](const juce::String& text) -> double
               {
                   static const char* kPdlyRates[10] = { "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/8D", "1/4D" };
                   const auto trimmed = text.trim();
@@ -160,24 +180,26 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       if (trimmed.equalsIgnoreCase(kPdlyRates[i]))
                           return static_cast<double>(i);
                   }
-                  return trimmed.getDoubleValue();
+                  if (auto v = sdverb::tryParseDouble(trimmed.toStdString()); v && *v >= 0.0 && *v <= 9.0)
+                      return *v;
+                  return predelayRateKnob.slider.getValue();
               });
     setupKnob(dampingKnob, "damping", "DAMPING",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(dampingKnob.slider, "%"));
 
     // Mode-specific row 3 (only one mode's controls are visible at a time)
     setupKnob(modDepthKnob, "mod_depth", "MOD",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(modDepthKnob.slider, "%"));
     // v1.5.0 MOD Rate (MOD row 3, right cell): 0.05-10 Hz, 0.3 Hz is the
     // fixed rate used before v1.5.0
     setupKnob(modRateKnob, "mod_rate", "MOD RATE",
               [](double v) { return juce::String(v, 2) + " Hz"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(modRateKnob.slider, "Hz"));
     setupKnob(shimAmountKnob, "shim_amount", "SHIMMER",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(shimAmountKnob.slider, "%"));
     setupKnob(shimIntervalKnob, "shim_interval", "SHIM INT",
               [](double v)
               {
@@ -185,7 +207,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                   const int idx = juce::jlimit(0, 2, static_cast<int>(std::round(v)));
                   return juce::String(kIntervals[idx]);
               },
-              [](const juce::String& text) -> double
+              [this](const juce::String& text) -> double
               {
                   static const char* kIntervals[3] = { "+12", "+7", "+19" };
                   const auto trimmed = text.trim();
@@ -194,7 +216,9 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       if (trimmed.equalsIgnoreCase(kIntervals[i]))
                           return static_cast<double>(i);
                   }
-                  return trimmed.getDoubleValue();
+                  if (auto v = sdverb::tryParseDouble(trimmed.toStdString()); v && *v >= 0.0 && *v <= 2.0)
+                      return *v;
+                  return shimIntervalKnob.slider.getValue();
               });
 
     // CONV: IR selector + file load + reverse toggle
@@ -243,7 +267,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     // 100% is the full Hadamard mixing used before v1.5.0
     setupKnob(diffusionKnob, "diffusion", "DIFFUSE",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(diffusionKnob.slider, "%"));
 
     // Column 2: GATE & DUCKING
     addAndMakeVisible(gateActiveButton);
@@ -258,10 +282,10 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 
     setupKnob(gateThreshKnob, "gate_thresh", "THRESH",
               formatDbValue,
-              parseStandardUnitValue);
+              makeStrictStandardParser(gateThreshKnob.slider, "dB"));
     setupKnob(gateHoldKnob, "gate_hold", "HOLD",
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " ms"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(gateHoldKnob.slider, "ms"));
     setupKnob(gateRateKnob, "gate_rate", "HOLD",
               [](double v)
               {
@@ -269,7 +293,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                   const int idx = juce::jlimit(0, 5, static_cast<int>(std::round(v)));
                   return juce::String(kRates[idx]);
               },
-              [](const juce::String& text) -> double
+              [this](const juce::String& text) -> double
               {
                   static const char* kRates[6] = { "1/32", "1/16", "1/8", "1/4", "1/16T", "1/8D" };
                   const auto trimmed = text.trim();
@@ -278,27 +302,29 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       if (trimmed.equalsIgnoreCase(kRates[i]))
                           return static_cast<double>(i);
                   }
-                  return trimmed.getDoubleValue();
+                  if (auto v = sdverb::tryParseDouble(trimmed.toStdString()); v && *v >= 0.0 && *v <= 5.0)
+                      return *v;
+                  return gateRateKnob.slider.getValue();
               });
     setupKnob(gateRelKnob, "gate_rel", "RELEASE",
               [](double v) { return juce::String(v, 1) + " ms"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(gateRelKnob.slider, "ms"));
     setupKnob(duckingKnob, "duck_amount", "DUCKING",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(duckingKnob.slider, "%"));
 
     // v1.4.0 ducking parameters (row 3 of GATE & DUCKING, three
     // across; the value text boxes are capped by the cell width in
     // resized())
     setupKnob(duckThreshKnob, "duck_thresh", "D-THRESH",
               formatDbValue,
-              parseStandardUnitValue);
+              makeStrictStandardParser(duckThreshKnob.slider, "dB"));
     setupKnob(duckRatioKnob, "duck_ratio", "D-RATIO",
               [](double v) { return juce::String(v, 1) + " :1"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(duckRatioKnob.slider, ":1"));
     setupKnob(duckReleaseKnob, "duck_release", "D-REL",
               [](double v) { return juce::String(v, 1) + " ms"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(duckReleaseKnob.slider, "ms"));
 
     // v1.5.0 Tail Mode (column 2, row 4, combo: NORMAL / REVERSE / NONLIN)
     addAndMakeVisible(tailModeBox);
@@ -332,7 +358,7 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 
     setupKnob(lowCutKnob, "in_hpf", "LOW CUT",
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " Hz"; },
-              parseFreqUnitValue);
+              makeStrictFreqParser(lowCutKnob.slider));
     setupKnob(highCutKnob, "in_lpf", "HIGH CUT",
               [](double v)
               {
@@ -340,34 +366,34 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       return juce::String(v / 1000.0, 1) + " kHz";
                   return juce::String(static_cast<int>(std::round(v))) + " Hz";
               },
-              parseFreqUnitValue);
+              makeStrictFreqParser(highCutKnob.slider));
     setupKnob(widthKnob, "width", "WIDTH",
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(widthKnob.slider, "%"));
     setupKnob(mixKnob, "mix", "MIX",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(mixKnob.slider, "%"));
 
     // v1.4.0 output / ER parameters (row 3 of TONE & MIX)
     setupKnob(outGainKnob, "out_gain", "OUT GAIN",
               formatDbValue,
-              parseStandardUnitValue);
+              makeStrictStandardParser(outGainKnob.slider, "dB"));
     setupKnob(erBalanceKnob, "er_balance", "ER BAL",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(erBalanceKnob.slider, "%"));
 
     // v1.5.0 Band Decay (column 3, row 4, three across; FDN cores only).
     // Low doubles as the "low Decay multiplier" of item 2, so no
     // duplicate parameter is created.
     setupKnob(decayLowKnob, "decay_low", "D-LOW",
               [](double v) { return juce::String(v, 2) + " x"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(decayLowKnob.slider, "x"));
     setupKnob(decayMidKnob, "decay_mid", "D-MID",
               [](double v) { return juce::String(v, 2) + " x"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(decayMidKnob.slider, "x"));
     setupKnob(decayHighKnob, "decay_high", "D-HIGH",
               [](double v) { return juce::String(v, 2) + " x"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(decayHighKnob.slider, "x"));
 
     // v1.3.0 bottom strip: WET & SYNC
     addAndMakeVisible(freezeButton);
@@ -393,10 +419,10 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
 
     setupKnob(bpmManualKnob, "bpm_manual", "BPM",
               [](double v) { return juce::String(v, 1) + " BPM"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(bpmManualKnob.slider, "BPM"));
     setupKnob(wetHpfKnob, "wet_hpf", "WET LOW",
               [](double v) { return juce::String(static_cast<int>(std::round(v))) + " Hz"; },
-              parseFreqUnitValue);
+              makeStrictFreqParser(wetHpfKnob.slider));
     setupKnob(wetLpfKnob, "wet_lpf", "WET HIGH",
               [](double v)
               {
@@ -404,10 +430,10 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       return juce::String(v / 1000.0, 1) + " kHz";
                   return juce::String(static_cast<int>(std::round(v))) + " Hz";
               },
-              parseFreqUnitValue);
+              makeStrictFreqParser(wetLpfKnob.slider));
     setupKnob(wetMidKnob, "wet_mid", "WET MID",
               formatDbValue,
-              parseStandardUnitValue);
+              makeStrictStandardParser(wetMidKnob.slider, "dB"));
     // Audit fix (P1): Wet Mid frequency (was a fixed 500 Hz).
     // Default 500 Hz = the old fixed value.
     setupKnob(wetMidFreqKnob, "wet_mid_freq", "WET FREQ",
@@ -417,16 +443,16 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
                       return juce::String(v / 1000.0, 1) + " kHz";
                   return juce::String(static_cast<int>(std::round(v))) + " Hz";
               },
-              parseFreqUnitValue);
+              makeStrictFreqParser(wetMidFreqKnob.slider));
     setupKnob(erAmountKnob, "er_amount", "EARLY",
               [](double v) { return juce::String(v, 1) + " %"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(erAmountKnob.slider, "%"));
     setupKnob(lrDelayKnob, "lr_delay", "L/R DLY",
               [](double v) { return juce::String(v, 1) + " ms"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(lrDelayKnob.slider, "ms"));
     setupKnob(erSizeKnob, "er_size", "ER SIZE",
               [](double v) { return juce::String(v, 2) + " x"; },
-              parseStandardUnitValue);
+              makeStrictStandardParser(erSizeKnob.slider, "x"));
 
     // v1.4.0 output limiter toggle (bottom strip button row)
     addAndMakeVisible(outLimitButton);
@@ -673,7 +699,9 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     const bool outLimitOn = apvts.getRawParameterValue("out_limit")->load() >= 0.5f;
     outLimitButton.setButtonText(outLimitOn ? "LIMIT: ON" : "LIMIT: OFF");
 
-    lastDecayVal    = apvts.getRawParameterValue("decay")->load();
+    lastDecayVal    = decaySyncOn
+        ? sdverb::decaySyncSeconds(audioProcessor.getLastKnownBpm())
+        : apvts.getRawParameterValue("decay")->load();
     lastHoldVal     = apvts.getRawParameterValue("gate_hold")->load();
     lastHoldRateIdx = static_cast<int>(apvts.getRawParameterValue("gate_rate")->load());
     lastHoldSync    = syncOn;
@@ -690,17 +718,19 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
 void SDVerbAudioProcessorEditor::updateVisualizerShape()
 {
     auto& apvts = audioProcessor.getAPVTS();
-    const bool  pdlySyncOn = apvts.getRawParameterValue("pdly_sync")->load() >= 0.5f;
-    float predelay         = apvts.getRawParameterValue("predelay")->load();
-    const float decay      = apvts.getRawParameterValue("decay")->load();
-    const bool  gateOn     = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
-    const float gateThresh = apvts.getRawParameterValue("gate_thresh")->load();
-    const bool  syncOn     = apvts.getRawParameterValue("gate_sync")->load() >= 0.5f;
-    float holdMs           = apvts.getRawParameterValue("gate_hold")->load();
-    const float gateRel    = apvts.getRawParameterValue("gate_rel")->load();
-    const float width      = apvts.getRawParameterValue("width")->load();
-
-    const double bpm = audioProcessor.getLastKnownBpm();
+    const bool  pdlySyncOn  = apvts.getRawParameterValue("pdly_sync")->load() >= 0.5f;
+    float predelay          = apvts.getRawParameterValue("predelay")->load();
+    const bool  decaySyncOn = apvts.getRawParameterValue("decay_sync")->load() >= 0.5f;
+    const double bpm        = audioProcessor.getLastKnownBpm();
+    const float decay       = decaySyncOn
+        ? sdverb::decaySyncSeconds(bpm)
+        : apvts.getRawParameterValue("decay")->load();
+    const bool  gateOn      = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
+    const float gateThresh  = apvts.getRawParameterValue("gate_thresh")->load();
+    const bool  syncOn      = apvts.getRawParameterValue("gate_sync")->load() >= 0.5f;
+    float holdMs            = apvts.getRawParameterValue("gate_hold")->load();
+    const float gateRel     = apvts.getRawParameterValue("gate_rel")->load();
+    const float width       = apvts.getRawParameterValue("width")->load();
     if (pdlySyncOn)
     {
         const int rateIdx = static_cast<int>(apvts.getRawParameterValue("pdly_rate")->load());
@@ -837,7 +867,10 @@ void SDVerbAudioProcessorEditor::timerCallback()
     if (gateState != lastGateState)
     {
         lastGateState = gateState;
-        repaint();
+        const Layout L = computeLayout(getWidth(), getHeight());
+        const auto badgeRect = juce::Rectangle<float>(L.ox + 10.0f * L.sc, L.oy + 196.0f * L.sc,
+                                                      L.sidebarW - 22.0f * L.sc, 30.0f * L.sc);
+        repaint(badgeRect.getSmallestIntegerContainer().expanded(2));
     }
 }
 

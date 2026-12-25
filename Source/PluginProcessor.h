@@ -116,7 +116,7 @@ public:
     // (the L4 silent-restore rule applies to setStateInformation only).
     void storeAbSlot(int slot);
     void recallAbSlot(int slot);
-    int getAbActiveSlot() const noexcept { return abActiveSlot; }
+    int getAbActiveSlot() const noexcept { return abActiveSlot.load(std::memory_order_relaxed); }
     bool hasAbSlot(int slot) const noexcept;
     void setMixLock(bool locked) noexcept { mixLockAtomic.store(locked, std::memory_order_relaxed); }
     bool getMixLock() const noexcept { return mixLockAtomic.load(std::memory_order_relaxed); }
@@ -213,6 +213,8 @@ private:
     // is audio-thread safe. Also clears the scope FIFO, so the GUI
     // envelope display blanks on bypass instead of holding the last
     // pre-bypass points (audit fix P2).
+    void applyProgramInternal(int index, bool preserveMix);
+    void sanitizeSlotStateTree(juce::ValueTree& tree, bool stripAbHolders = false) const;
     void resetDspState();
 
     // Host-bypass tail fade-out (audit fix P1): runs the reverb core
@@ -443,11 +445,13 @@ private:
     // ~28 ms per 10 s of audio, measured 2026-12-08).
     float outLimCeilingLin = 1.0f;
 
-    // v1.4.0 A/B slots (processor-held, not saved in the state) and
-    // Mix lock. A slot is valid once storeAbSlot has filled it.
+    // A/B slots (persisted since schemaVersion 2) and Mix lock.
+    // abLock guards abSlotA/abSlotB snapshots across message/state
+    // restore calls (never touched on the audio thread).
+    mutable juce::CriticalSection abLock;
     juce::ValueTree abSlotA;
     juce::ValueTree abSlotB;
-    int abActiveSlot = 0;
+    std::atomic<int> abActiveSlot { 0 };
     std::atomic<bool> mixLockAtomic { false };
 
     // v1.5.0 Tail modes (Reverse / Nonlin): zero-latency wet-envelope

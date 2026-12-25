@@ -55,7 +55,10 @@ public:
     void mouseDrag(const juce::MouseEvent& e) override
     {
         if (!isEnabled() || e.mods.isPopupMenu() || e.mods.isAltDown() || e.mods.isCtrlDown())
+        {
+            lastDragPos = e.position;
             return;
+        }
 
         const float dx = e.position.x - lastDragPos.x;
         const float dy = lastDragPos.y - e.position.y;
@@ -84,7 +87,12 @@ public:
     void mouseUp(const juce::MouseEvent& e) override
     {
         if (e.mods.isPopupMenu())
+        {
+            // Ensure JUCE closes any active drag/change gesture even if a
+            // popup button is released during a left drag.
+            juce::Slider::mouseUp(e);
             return;
+        }
 
         if (wasCtrlReset)
         {

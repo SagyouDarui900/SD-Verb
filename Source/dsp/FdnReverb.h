@@ -430,7 +430,12 @@ struct WetEq
         // requested values, never on stale coefficients: leaving bypass
         // always goes through update() first, which recomputes any
         // coefficient whose value changed while bypassed.
-        bypass = (hpfHz <= 20.5f && lpfHz >= 19999.5f && std::abs(midDb) <= 0.01f);
+        const bool wantBypass = (hpfHz <= 20.5f && lpfHz >= 19999.5f && std::abs(midDb) <= 0.01f);
+        // Reset stale filter states when leaving bypass so re-enabling
+        // WetEq never replays pre-bypass transients.
+        if (bypass && !wantBypass)
+            reset();
+        bypass = wantBypass;
     }
 
     bool isBypassed() const noexcept { return bypass; }
@@ -472,6 +477,7 @@ struct EarlyReflections
     {
         tapL.reset();
         tapR.reset();
+        wasActive = false;
     }
 
     // v1.4.0: balance (ER/Late balance) and size (tap-delay scale).
@@ -488,14 +494,20 @@ struct EarlyReflections
         if (amt <= 0.0f)
         {
             // v1.3.1: at 0% the taps are not fed at all, so the two delay
-            // writes and the four tap reads per sample are skipped. Turning
-            // the amount up later starts from empty taps (no pre-history);
-            // the taps are only 5-29 ms long, so the onset difference is
-            // below one tap length.
+            // writes and the four tap reads per sample are skipped. Clear
+            // the taps once on deactivation so turning the amount back up
+            // truly starts from empty taps (no stale pre-history).
+            if (wasActive)
+            {
+                tapL.reset();
+                tapR.reset();
+                wasActive = false;
+            }
             outL = 0.0f;
             outR = 0.0f;
             return;
         }
+        wasActive = true;
         // The taps are fed the raw dry signal, which can be an
         // extreme finite value; clamp before it enters the lines
         // so the tap sum cannot overflow to Inf.
@@ -525,6 +537,7 @@ struct EarlyReflections
 private:
     double sampleRate = 44100.0;
     DelayLine tapL, tapR;
+    bool wasActive = false;
 };
 
 struct WetDelayLR
