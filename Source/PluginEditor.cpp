@@ -269,6 +269,13 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " %"; },
               makeStrictStandardParser(diffusionKnob.slider, "%"));
 
+    // v1.6.2 (S-2): Nonlin Hold (column 1, Diffusion row right
+    // half; FDN cores only, shown only when tail mode is NONLIN):
+    // 50-2000 ms, 320 ms is 40% of the default Decay (0.8 s)
+    setupKnob(nonlinHoldKnob, "nonlin_hold_ms", "NL HOLD",
+              [](double v) { return juce::String(static_cast<int>(std::round(v))) + " ms"; },
+              makeStrictStandardParser(nonlinHoldKnob.slider, "ms"));
+
     // Column 2: GATE & DUCKING
     addAndMakeVisible(gateActiveButton);
     gateActiveButton.setClickingTogglesState(true);
@@ -326,10 +333,10 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
               [](double v) { return juce::String(v, 1) + " ms"; },
               makeStrictStandardParser(duckReleaseKnob.slider, "ms"));
 
-    // v1.5.0 Tail Mode (column 2, row 4, combo: NORMAL / REVERSE / NONLIN)
+    // v1.5.0 Tail Mode (column 2, row 4, combo: NORMAL / SWELL / NONLIN)
     addAndMakeVisible(tailModeBox);
     tailModeBox.addItem("TAIL: NORMAL", 1);
-    tailModeBox.addItem("TAIL: REVERSE", 2);
+    tailModeBox.addItem("TAIL: SWELL", 2);
     tailModeBox.addItem("TAIL: NONLIN", 3);
     tailModeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         audioProcessor.getAPVTS(), "tail_mode", tailModeBox);
@@ -406,6 +413,20 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
     decaySyncAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         audioProcessor.getAPVTS(), "decay_sync", decaySyncButton);
 
+    // v1.6.2 (S-C1): Decay Rate combo in the bottom-strip button
+    // row, next to the Decay Sync button. The item texts match the
+    // decay_rate parameter choices exactly (ComboBoxAttachment
+    // shows the parameter's own choice strings).
+    addAndMakeVisible(decayRateBox);
+    decayRateBox.addItem("1/4", 1);
+    decayRateBox.addItem("1/2", 2);
+    decayRateBox.addItem("1 Bar", 3);
+    decayRateBox.addItem("2 Bars", 4);
+    decayRateBox.addItem("10 Beats", 5);
+    decayRateBox.addItem("4 Bars", 6);
+    decayRateAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        audioProcessor.getAPVTS(), "decay_rate", decayRateBox);
+
     addAndMakeVisible(bpmHostButton);
     bpmHostButton.setClickingTogglesState(true);
     bpmHostAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
@@ -461,11 +482,13 @@ SDVerbAudioProcessorEditor::SDVerbAudioProcessorEditor(SDVerbAudioProcessor& p)
         audioProcessor.getAPVTS(), "out_limit", outLimitButton);
 
     // Listen to parameter changes for Shape Guide & Toggle labels
-    for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
+    // ("tail_mode" is here so the Nonlin Hold knob visibility in
+    // updateSidebarReadouts follows the Tail Mode combo)
+    for (const auto* id : { "algo", "tail_mode", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
                             "ir_select", "ir_reverse",
-                            "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
+                            "bpm_manual", "bpm_host", "decay_sync", "decay_rate", "wet_hpf", "wet_lpf", "wet_mid",
                             "er_amount", "freeze", "duck_mode", "lr_delay", "out_limit" })
     {
         audioProcessor.getAPVTS().addParameterListener(id, this);
@@ -488,7 +511,7 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
     juce::PopupMenu::dismissAllActiveMenus();
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
-                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider,
+                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider, &nonlinHoldKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
@@ -501,11 +524,11 @@ SDVerbAudioProcessorEditor::~SDVerbAudioProcessorEditor()
         sl->removeMouseListener(this);
     }
 
-    for (const auto* id : { "algo", "pdly_sync", "predelay", "pdly_rate", "decay",
+    for (const auto* id : { "algo", "tail_mode", "pdly_sync", "predelay", "pdly_rate", "decay",
                             "gate_enabled", "gate_thresh", "gate_sync", "gate_hold", "gate_rate", "gate_rel",
                             "lofi_enabled", "width", "mod_depth", "shim_amount", "shim_interval",
                             "ir_select", "ir_reverse",
-                            "bpm_manual", "bpm_host", "decay_sync", "wet_hpf", "wet_lpf", "wet_mid",
+                            "bpm_manual", "bpm_host", "decay_sync", "decay_rate", "wet_hpf", "wet_lpf", "wet_mid",
                             "er_amount", "freeze", "duck_mode", "lr_delay", "out_limit" })
     {
         audioProcessor.getAPVTS().removeParameterListener(id, this);
@@ -634,6 +657,16 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     shimAmountKnob.label.setVisible(isShimmer);
     shimIntervalKnob.slider.setVisible(isShimmer);
     shimIntervalKnob.label.setVisible(isShimmer);
+
+    // v1.6.2 (F2): while the stability cap has squeezed the
+    // effective shimmer gain below audibility, the knob reads
+    // "SHIMMER OFF" so the silence has a visible reason.
+    const bool shimSkipped = audioProcessor.isShimmerSkipped();
+    if (shimSkipped != lastShimSkipped)
+    {
+        lastShimSkipped = shimSkipped;
+        shimAmountKnob.label.setText(shimSkipped ? "SHIMMER OFF" : "SHIMMER", juce::dontSendNotification);
+    }
     irSelectLabel.setVisible(isConv);
     irSelectBox.setVisible(isConv);
     irLoadButton.setVisible(isConv);
@@ -646,6 +679,14 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
                         algoIdx == 4 || algoIdx == 7 || algoIdx == 8);
     diffusionKnob.slider.setVisible(isFdn);
     diffusionKnob.label.setVisible(isFdn);
+    // v1.6.2 (S-2): the Nonlin Hold knob lives in the Diffusion
+    // row's right half, so it only exists in FDN cores; in CONV
+    // the hold time stays host / automation only (see README).
+    // The row layout itself does not change with the tail mode,
+    // so no resized() re-run is needed here.
+    const bool isNonlin = (static_cast<int>(apvts.getRawParameterValue("tail_mode")->load()) == 2);
+    nonlinHoldKnob.slider.setVisible(isFdn && isNonlin);
+    nonlinHoldKnob.label.setVisible(isFdn && isNonlin);
     decayLowKnob.slider.setVisible(isFdn);
     decayLowKnob.label.setVisible(isFdn);
     decayMidKnob.slider.setVisible(isFdn);
@@ -669,6 +710,18 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     const bool gateOn = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
     gateActiveButton.setButtonText(gateOn ? "GATE ON" : "GATE OFF");
 
+    // v1.6.2 (F5): External with no sidechain connected falls back
+    // to the dry input; say so on the trigger combo instead of
+    // leaving the fallback silent (same idea as the SHIMMER OFF
+    // label above). changeItemText only relabels the item, so the
+    // attachment and the selection are untouched.
+    const bool extTrigFallback = audioProcessor.isExtTrigFallback();
+    if (extTrigFallback != lastExtTrigFallback)
+    {
+        lastExtTrigFallback = extTrigFallback;
+        trigSourceBox.changeItemText(2, extTrigFallback ? "TRIG: EXT (INT)" : "TRIG: EXT");
+    }
+
     const bool syncOn = apvts.getRawParameterValue("gate_sync")->load() >= 0.5f;
     holdSyncButton.setButtonText(syncOn ? "SYNC: ON" : "SYNC: OFF");
 
@@ -691,7 +744,7 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     freezeButton.setButtonText(freezeOn ? "FREEZE: ON" : "FREEZE: OFF");
 
     const bool decaySyncOn = apvts.getRawParameterValue("decay_sync")->load() >= 0.5f;
-    decaySyncButton.setButtonText(decaySyncOn ? "DECAY: SYNC ON" : "DECAY: SYNC OFF");
+    decaySyncButton.setButtonText(decaySyncOn ? "D-SYNC: ON" : "D-SYNC: OFF");
 
     const bool bpmHostOn = apvts.getRawParameterValue("bpm_host")->load() >= 0.5f;
     bpmHostButton.setButtonText(bpmHostOn ? "BPM: HOST" : "BPM: MANUAL");
@@ -700,7 +753,8 @@ void SDVerbAudioProcessorEditor::updateSidebarReadouts()
     outLimitButton.setButtonText(outLimitOn ? "LIMIT: ON" : "LIMIT: OFF");
 
     lastDecayVal    = decaySyncOn
-        ? sdverb::decaySyncSeconds(audioProcessor.getLastKnownBpm())
+        ? sdverb::decaySyncSeconds(audioProcessor.getLastKnownBpm(),
+                                   static_cast<int>(apvts.getRawParameterValue("decay_rate")->load()))
         : apvts.getRawParameterValue("decay")->load();
     lastHoldVal     = apvts.getRawParameterValue("gate_hold")->load();
     lastHoldRateIdx = static_cast<int>(apvts.getRawParameterValue("gate_rate")->load());
@@ -723,7 +777,8 @@ void SDVerbAudioProcessorEditor::updateVisualizerShape()
     const bool  decaySyncOn = apvts.getRawParameterValue("decay_sync")->load() >= 0.5f;
     const double bpm        = audioProcessor.getLastKnownBpm();
     const float decay       = decaySyncOn
-        ? sdverb::decaySyncSeconds(bpm)
+        ? sdverb::decaySyncSeconds(bpm,
+                                   static_cast<int>(apvts.getRawParameterValue("decay_rate")->load()))
         : apvts.getRawParameterValue("decay")->load();
     const bool  gateOn      = apvts.getRawParameterValue("gate_enabled")->load() >= 0.5f;
     const float gateThresh  = apvts.getRawParameterValue("gate_thresh")->load();
@@ -755,7 +810,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
     const auto& pal = lookAndFeel.palette();
 
     for (auto* lbl : { &sizeKnob.label, &decayKnob.label, &predelayKnob.label, &predelayRateKnob.label, &dampingKnob.label,
-                       &modDepthKnob.label, &modRateKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &diffusionKnob.label, &irSelectLabel,
+                       &modDepthKnob.label, &modRateKnob.label, &shimAmountKnob.label, &shimIntervalKnob.label, &diffusionKnob.label, &nonlinHoldKnob.label, &irSelectLabel,
                        &gateThreshKnob.label, &gateHoldKnob.label, &gateRateKnob.label, &gateRelKnob.label, &duckingKnob.label,
                        &duckThreshKnob.label, &duckRatioKnob.label, &duckReleaseKnob.label,
                        &lowCutKnob.label, &highCutKnob.label, &widthKnob.label, &mixKnob.label,
@@ -769,7 +824,7 @@ void SDVerbAudioProcessorEditor::applyTheme()
     }
 
     for (auto* sl : { &sizeKnob.slider, &decayKnob.slider, &predelayKnob.slider, &predelayRateKnob.slider, &dampingKnob.slider,
-                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider,
+                      &modDepthKnob.slider, &modRateKnob.slider, &shimAmountKnob.slider, &shimIntervalKnob.slider, &diffusionKnob.slider, &nonlinHoldKnob.slider,
                       &gateThreshKnob.slider, &gateHoldKnob.slider, &gateRateKnob.slider, &gateRelKnob.slider, &duckingKnob.slider,
                       &duckThreshKnob.slider, &duckRatioKnob.slider, &duckReleaseKnob.slider,
                       &lowCutKnob.slider, &highCutKnob.slider, &widthKnob.slider, &mixKnob.slider,
@@ -796,6 +851,9 @@ void SDVerbAudioProcessorEditor::applyTheme()
     duckModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     duckModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
     duckModeBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
+    decayRateBox.setColour(juce::ComboBox::textColourId, pal.textMain);
+    decayRateBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
+    decayRateBox.setColour(juce::ComboBox::outlineColourId, pal.borderLine);
     // v1.5.0: Tail Mode combo, same colours as the other combos
     tailModeBox.setColour(juce::ComboBox::textColourId, pal.textMain);
     tailModeBox.setColour(juce::ComboBox::backgroundColourId, pal.baseBg);
@@ -1502,9 +1560,13 @@ void SDVerbAudioProcessorEditor::resized()
         if (isFdn)
         {
             // Diffusion (v1.5.0), FDN cores only: row 3 when the
-            // mode row is absent, row 4 in MOD/SHIMMER.
+            // mode row is absent, row 4 in MOD/SHIMMER. The right
+            // half of the row is otherwise empty, so the Nonlin
+            // Hold knob (v1.6.2, S-2) takes it; it is only shown
+            // when tail mode is NONLIN (see updateSidebarReadouts).
             auto rowDiffuse = col;
             placeKnob(diffusionKnob, rowDiffuse.removeFromLeft(halfW));
+            placeKnob(nonlinHoldKnob, rowDiffuse);
         }
     }
 
@@ -1596,13 +1658,24 @@ void SDVerbAudioProcessorEditor::resized()
         strip.removeFromTop(juce::roundToInt(sd::ui::kHeaderBandH * scaleY)); // header band (painted in paint())
         auto btnRow = strip.removeFromTop(juce::roundToInt(22.0f * scaleY));
         // Unequal shares: the DUCK combo ("DUCK: 2-STAGE") and the
-        // DECAY sync button have the longest texts and ellipsized at an
-        // equal fifth each ("DUCK: SING...").
+        // Decay Rate combo ("10 Beats" is its longest item) have the
+        // longest texts. The SYNC button was shortened from
+        // "DECAY: SYNC ON" (v1.6.2 S-C1) so the rate combo fits
+        // beside it, then given the "D-SYNC" prefix (v1.6.2 S-C1a)
+        // so it is not confused with the Gate Hold sync button
+        // ("SYNC: ON"/"SYNC: OFF") shown at the same time. The two
+        // extra characters cost 2% of the row, taken 1% each from
+        // FREEZE and BPM (both still fit their 11-character texts
+        // at the minimum size: 40.5 px needed at the 0.65 floor
+        // against 47 px of text area). At the minimum size the
+        // buttons shrink their text (0.65 floor) while both combos
+        // still fit their longest items.
         const int rowW = btnRow.getWidth();
-        freezeButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.17f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
-        decaySyncButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.23f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
-        bpmHostButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.16f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
-        duckModeBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.28f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        freezeButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.14f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        decaySyncButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.14f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        decayRateBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.18f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        bpmHostButton.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.14f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
+        duckModeBox.setBounds(btnRow.removeFromLeft(juce::roundToInt(rowW * 0.26f)).reduced(juce::roundToInt(2.0f * scaleX), 0));
         outLimitButton.setBounds(btnRow.reduced(juce::roundToInt(2.0f * scaleX), 0));
         strip.removeFromTop(juce::roundToInt(4.0f * scaleY));
 

@@ -33,7 +33,7 @@ struct FactoryPreset
     // v1.3.0 (appended; existing field order is unchanged)
     float bpmManual;    // 20..300 BPM (manual BPM when Use Host BPM is off)
     bool bpmHost;       // use the DAW playhead BPM when available
-    bool decaySync;     // Decay follows 60 / BPM * 10 s (capped at 10.0 s)
+    bool decaySync;     // Decay follows 60 / BPM * beats (decayRate note value, capped at 10.0 s)
     float wetHpf;       // 20..1000 Hz (wet-only low cut)
     float wetLpf;       // 1000..20000 Hz (wet-only high cut)
     float wetMid;       // -24..+6 dB at wetMidFreq (wet-only mid cut/boost)
@@ -61,12 +61,22 @@ struct FactoryPreset
     float decayHigh = 1.0f;     // 0.25..4.0x high-band (>= 2 kHz) Decay multiplier
     float modRate = 0.3f;       // 0.05..10 Hz MOD LFO rate (0.3 = the old fixed rate)
     float diffusion = 100.0f;   // 0..100 % FDN mixing (100% = the old full Hadamard mixing)
-    int tailMode = 0;           // 0 = Normal, 1 = Reverse, 2 = Nonlin
+    int tailMode = 0;           // 0 = Normal, 1 = Swell, 2 = Nonlin
     // Audit fix (P1, appended with defaults; the 17 initializers
     // below omit them, so every existing preset keeps the old
     // behaviour: Wet Mid at 500 Hz, gate/ducker on the dry input)
     float wetMidFreq = 500.0f;  // 100..5000 Hz Wet Mid peaking frequency (500 = the old fixed value)
     int trigSource = 0;         // 0 = Internal (dry input), 1 = External (sidechain bus 3/4)
+    // v1.6.2 (appended with defaults; the 17 initializers below omit
+    // them, so every existing preset keeps the old behaviour)
+    float nonlinHoldMs = 320.0f; // 50..2000 ms NONLIN tail-mode hold (320 = 40% of the 0.8 s default Decay)
+    int erSource = 0;            // 0 = Dry (early reflections from the raw dry signal), 1 = Filtered
+    float lofiSteps = 384.0f;    // 256..1024 Lo-Fi quantization steps (384 = the old fixed value)
+    // v1.6.2, phase C (appended with defaults; the 17 initializers
+    // below omit them, so every existing preset keeps the old
+    // behaviour: Decay Sync at 10 beats, Linear mix)
+    int decayRate = 4;           // 0..5 Decay Sync note value (0 = 1/4, 1 = 1/2, 2 = 1 Bar, 3 = 2 Bars, 4 = 10 Beats, 5 = 4 Bars; 4 = the old 60 / BPM * 10 s rule)
+    int mixLaw = 0;              // 0 = Linear (the old mix), 1 = Equal Power
 };
 
 inline constexpr FactoryPreset kFactoryPresets[] = {

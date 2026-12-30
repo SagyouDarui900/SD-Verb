@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(SDVerb VERSION 1.6.1)
+project(SDVerb VERSION 1.6.2)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -170,6 +170,42 @@ target_link_libraries(V160AuditFixesTest
 )
 
 add_test(NAME V160AuditFixesTest COMMAND V160AuditFixesTest)
+
+# v1.6.2 features (F1-F3, F12): Tail Mode rename + Nonlin Hold,
+# SHIMMER cap normalization + skip flag, ER source select,
+# Lo-Fi quantization steps + anti-alias filter.
+juce_add_console_app(V162FeaturesTest PRODUCT_NAME "SDVerb_V162FeaturesTest")
+
+target_sources(V162FeaturesTest PRIVATE
+    Tests/V162FeaturesTest.cpp
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+)
+
+target_include_directories(V162FeaturesTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_compile_definitions(V162FeaturesTest PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JucePlugin_Name="SD-Verb"
+)
+
+target_link_libraries(V162FeaturesTest
+    PRIVATE
+        SDVerb_Assets
+        juce::juce_audio_utils
+        juce::juce_audio_formats
+        juce::juce_dsp
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+add_test(NAME V162FeaturesTest COMMAND V162FeaturesTest)
 
 # Timing-sensitive tests (audit fix 2026-12-22): these assert on
 # wall-clock timing / CPU and flake under load or under a sanitizer,

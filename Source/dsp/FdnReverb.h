@@ -247,14 +247,16 @@ private:
 /**
  * Shared helpers for the reverb core and the convolution wet post-processor.
  */
-// Feedback-loop quantization (~8.6 bit, trunc avoids limit cycles)
-SDVERB_FORCE_INLINE float quantizeLoFi(float x) noexcept
+// Feedback-loop quantization (default ~8.6 bit, trunc avoids limit cycles).
+// v1.6.2 (F12): the step count is a parameter (lofi_steps, 256-1024,
+// default 384 = the old fixed value), so existing presets sound the same.
+SDVERB_FORCE_INLINE float quantizeLoFi(float x, float levels = 384.0f) noexcept
 {
     x = sanitizeSample(x);
     if (std::abs(x) < 1.0e-4f)
         return 0.0f;
-    constexpr float levels = 384.0f;
-    return std::trunc(x * levels) / levels;
+    const float lv = std::clamp(levels, 1.0f, 65536.0f);
+    return std::trunc(x * lv) / lv;
 }
 
 // One-pole low-pass coefficient for a damping percentage:
@@ -315,6 +317,9 @@ struct ConvWetPost
     {
         sampleRate = (newSampleRate > 0.0) ? newSampleRate : 44100.0;
         lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
+        // v1.6.2 (F12): anti-alias 1-pole before the Lo-Fi sample &
+        // hold, at the hold rate's Nyquist (~7.35 kHz).
+        lofiAaAlpha = std::exp(-2.0f * 3.14159265358979323846f * 7350.0f / static_cast<float>(sampleRate));
         reset();
     }
 
@@ -322,23 +327,31 @@ struct ConvWetPost
     {
         dampL.reset();
         dampR.reset();
+        aaL.reset();
+        aaR.reset();
         lofiCounter = 0;
         lofiHoldL = 0.0f;
         lofiHoldR = 0.0f;
     }
 
     SDVERB_FORCE_INLINE void processSample(float inL, float inR, float dampAlpha, bool lofiEnabled,
-                              float& outL, float& outR) noexcept
+                              float& outL, float& outR, float lofiSteps = 384.0f) noexcept
     {
         float dL = dampL.process(inL, dampAlpha);
         float dR = dampR.process(inR, dampAlpha);
 
         if (lofiEnabled)
         {
+            // v1.6.2 (F12): low-pass at the hold rate's Nyquist
+            // before the hold, so the hold does not fold ultrasonic
+            // content down into the audible band. Runs only while
+            // Lo-Fi is on, so the dry wet path is untouched.
+            dL = aaL.process(dL, lofiAaAlpha);
+            dR = aaR.process(dR, lofiAaAlpha);
             if (lofiCounter == 0)
             {
-                lofiHoldL = quantizeLoFi(dL);
-                lofiHoldR = quantizeLoFi(dR);
+                lofiHoldL = quantizeLoFi(dL, lofiSteps);
+                lofiHoldR = quantizeLoFi(dR, lofiSteps);
             }
             if (++lofiCounter >= lofiHoldInterval)
                 lofiCounter = 0;
@@ -353,6 +366,8 @@ struct ConvWetPost
 private:
     double sampleRate = 44100.0;
     OnePoleLPF dampL, dampR;
+    OnePoleLPF aaL, aaR;
+    float lofiAaAlpha = 0.5f;
     int lofiHoldInterval = 3;
     int lofiCounter = 0;
     float lofiHoldL = 0.0f, lofiHoldR = 0.0f;
@@ -477,7 +492,75 @@ struct EarlyReflections
     {
         tapL.reset();
         tapR.reset();
+        erHpfL.reset();
+        erHpfR.reset();
+        erLpfL.reset();
+        erLpfR.reset();
         wasActive = false;
+        wasFiltered = false;
+    }
+
+    // v1.6.2 (F3): coefficients for the Filtered ER source (a
+    // parallel HPF -> LPF at the input Low/High Cut values, no
+    // pre-delay). Only the coefficients move here; the filtering
+    // itself runs in processWithSource(). Mirrors WetEq::update():
+    // leaving the both-at-defaults bypass resets the states so a
+    // re-enable never replays stale transients.
+    void updateErFilters(float hpfHz, float lpfHz) noexcept
+    {
+        hpfHz = finiteOr(hpfHz, 20.0f);
+        lpfHz = finiteOr(lpfHz, 20000.0f);
+        const bool wantBypass = (hpfHz <= 20.5f && lpfHz >= 19999.5f);
+        if (bypassErFilters && !wantBypass)
+        {
+            erHpfL.reset();
+            erHpfR.reset();
+            erLpfL.reset();
+            erLpfR.reset();
+        }
+        bypassErFilters = wantBypass;
+        if (std::abs(hpfHz - lastErHpfHz) > 0.01f)
+        {
+            lastErHpfHz = hpfHz;
+            erHpfL.setHighPass(sampleRate, hpfHz);
+            erHpfR.setHighPass(sampleRate, hpfHz);
+        }
+        if (std::abs(lpfHz - lastErLpfHz) > 0.01f)
+        {
+            lastErLpfHz = lpfHz;
+            erLpfL.setLowPass(sampleRate, lpfHz);
+            erLpfR.setLowPass(sampleRate, lpfHz);
+        }
+    }
+
+    // v1.6.2 (F3): ER source select. Dry (false) feeds the taps
+    // from the raw dry signal, exactly as before. Filtered (true)
+    // runs the dry through the parallel HPF -> LPF first, so the
+    // reflections follow the input band while the distance stays on
+    // Pre-Delay. Switching back to Filtered after Dry resets the
+    // filter states, so no stale pre-history leaks into the taps.
+    SDVERB_FORCE_INLINE void processWithSource(float inL, float inR, bool filtered,
+                                               float amountPercent, float balancePercent,
+                                               float sizeFactor,
+                                               float& outL, float& outR) noexcept
+    {
+        if (filtered != wasFiltered)
+        {
+            if (filtered)
+            {
+                erHpfL.reset();
+                erHpfR.reset();
+                erLpfL.reset();
+                erLpfR.reset();
+            }
+            wasFiltered = filtered;
+        }
+        if (filtered && !bypassErFilters)
+        {
+            inL = erLpfL.process(erHpfL.process(inL));
+            inR = erLpfR.process(erHpfR.process(inR));
+        }
+        process(inL, inR, amountPercent, balancePercent, sizeFactor, outL, outR);
     }
 
     // v1.4.0: balance (ER/Late balance) and size (tap-delay scale).
@@ -538,6 +621,11 @@ private:
     double sampleRate = 44100.0;
     DelayLine tapL, tapR;
     bool wasActive = false;
+    // v1.6.2 (F3): parallel HPF -> LPF for the Filtered ER source
+    BiquadFilter erHpfL, erHpfR, erLpfL, erLpfR;
+    float lastErHpfHz = -1.0f, lastErLpfHz = -1.0f;
+    bool bypassErFilters = true;
+    bool wasFiltered = false;
 };
 
 struct WetDelayLR
@@ -713,11 +801,18 @@ public:
     static constexpr float kShimBaseDelaySamples = 2048.0f;
     static constexpr float kShimMaxFeedbackGain = 0.5f;
     // Stability factor for the shimmer outer loop (see processFdn):
-    // effectiveShimGain = min(shimGain, kShimStabilityFactor * (1 - maxLineGain)).
+    // effectiveShimGain = (shimGain / kShimMaxFeedbackGain) * cap, where
+    // cap = kShimStabilityFactor * (1 - maxLineGain) (v1.6.2, F2: the knob
+    // is normalized to the cap, so 100% is the cap itself).
     // Measured with an impulse sweep (decay 0.3-4 s, size 100%, +12 semitones):
     // the loop goes unstable at shimGain 0.25-0.5 (decay 0.3 s), 0.10-0.15
     // (decay 1 s), 0.05-0.10 (decay 2 s and 4 s). A factor of 0.2 keeps the
-    // effective gain 1.4-2.7x below those thresholds at every decay.
+    // effective gain about 2.8-11.7x below those thresholds at every decay
+    // (recomputed 2026-12-30 against the shortest effective line; the
+    // earlier "1.4-2.7x" was wrong).
+    // v1.6.2 (F2): the knob is normalized to the cap: 100% means "the
+    // most this Size / Decay allows", so the scale no longer lies.
+    // safe = (amount / 100) * cap, where cap = 0.2 * (1 - maxLineGain).
     static constexpr float kShimStabilityFactor = 0.2f;
 
     void prepare(double newSampleRate)
@@ -801,7 +896,15 @@ public:
         bandActive = false;
 
         lofiHoldInterval = std::max(1, static_cast<int>(std::round(sampleRate / 14700.0)));
+        // v1.6.2 (F12): anti-alias 1-pole before the Lo-Fi sample &
+        // hold, at the hold rate's Nyquist (~7.35 kHz).
+        lofiAaAlpha = std::exp(-2.0f * 3.14159265358979323846f * 7350.0f / static_cast<float>(sampleRate));
         feedbackGainPowCount = 0;
+
+        // v1.6.2 (F4): the FDN read positions glide toward a new
+        // delay table with a ~3 ms one-pole, so a same-core switch
+        // never jumps the read position.
+        fdnLenGlideAlpha = 1.0f - std::exp(-1.0f / (0.003f * static_cast<float>(sampleRate)));
 
         reset();
         updateFilters(120.0f, 12000.0f);
@@ -849,12 +952,25 @@ public:
 
         lofiCounterFdn = 0;
         lofiHoldFdn.fill(0.0f);
+        for (auto& f : lofiAaFdn) f.reset();
         lofiCounterMetal = 0;
         lofiHoldMetalL.fill(0.0f);
         lofiHoldMetalR.fill(0.0f);
+        for (auto& f : lofiAaMetalL) f.reset();
+        for (auto& f : lofiAaMetalR) f.reset();
         lofiCounterSpring = 0;
         lofiHoldSpringL.fill(0.0f);
         lofiHoldSpringR.fill(0.0f);
+        for (auto& f : lofiAaSpringL) f.reset();
+        for (auto& f : lofiAaSpringR) f.reset();
+
+        // v1.6.2 (F2): shimmer effective-gain / skip state
+        lastEffectiveShimGain = 0.0f;
+        shimSkipped = false;
+
+        // v1.6.2 (F4): after a reset the reads snap to the cached
+        // lengths (the lines are empty then anyway).
+        fdnReadLenInit = false;
 
         // v1.5.0 band Decay state
         for (int i = 0; i < 8; ++i)
@@ -878,6 +994,15 @@ public:
         metalFastPathSkips = 0;
         springFastPathSkips = 0;
     }
+
+    // v1.6.2 (F2): the last effective shimmer gain after the
+    // stability cap, and whether the shifter read is currently
+    // skipped because the cap squeezed it below audibility
+    // (< 0.001, about -60 dB). The processor mirrors these into
+    // atomics for the editor; both are 0 / false while SHIMMER
+    // is off or its amount is 0.
+    float getEffectiveShimGain() const noexcept { return lastEffectiveShimGain; }
+    bool isShimmerSkipped() const noexcept { return shimSkipped; }
 
     // v1.3.1: how many samples took the tail-silence fast path (all cores).
     // Used by the v1.3.1 performance test to prove the path actually engages.
@@ -910,6 +1035,11 @@ public:
         for (auto& f : fdnDamp) f.reset();
         for (auto& f : bandApLow) f.reset();
         for (auto& f : bandApHigh) f.reset();
+        for (auto& f : lofiAaFdn) f.reset();
+        for (auto& f : lofiAaMetalL) f.reset();
+        for (auto& f : lofiAaMetalR) f.reset();
+        for (auto& f : lofiAaSpringL) f.reset();
+        for (auto& f : lofiAaSpringR) f.reset();
         shimDelayL.reset();
         shimDelayR.reset();
         shimFbL = 0.0f;
@@ -932,12 +1062,31 @@ public:
         lpfR.reset();
     }
 
+    // v1.6.2 (F4): the six algorithms sharing the 8-channel FWHT
+    // FDN core (DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM)
+    // differ only in the delay table and the modulation / shimmer
+    // added on top, so switching between them keeps the tail.
+    static bool isFdnAlgorithm(Algorithm algo) noexcept
+    {
+        return algo == Algorithm::Dense || algo == Algorithm::Plate
+            || algo == Algorithm::Mod || algo == Algorithm::Shimmer
+            || algo == Algorithm::Chamber || algo == Algorithm::Room;
+    }
+
     void setAlgorithm(Algorithm newAlgo) noexcept
     {
         if (currentAlgo != newAlgo)
         {
+            // v1.6.2 (F4): a switch inside the FDN family does not
+            // reset the core: the delay lines keep their tails and
+            // only the read positions glide to the new table (see
+            // processFdn). A topology change (FDN <-> Schroeder <->
+            // CONV) still resets; the processor fades the wet out
+            // and back in around the switch.
+            const bool keepTail = isFdnAlgorithm(currentAlgo) && isFdnAlgorithm(newAlgo);
             currentAlgo = newAlgo;
-            resetReverbState();
+            if (!keepTail)
+                resetReverbState();
         }
     }
 
@@ -1050,9 +1199,11 @@ public:
                               float diffusionPercent = 100.0f,
                               float decayLowMult = 1.0f,
                               float decayMidMult = 1.0f,
-                              float decayHighMult = 1.0f) noexcept
+                              float decayHighMult = 1.0f,
+                              float lofiSteps = 384.0f) noexcept
     {
         shimRatio = finiteOr(shimRatio, 2.0f);
+        lofiSteps = finiteOr(lofiSteps, 384.0f);
 
         float filtL = 0.0f, filtR = 0.0f;
         processInputStage(inL, inR, preDelayMs, filtL, filtR);
@@ -1070,42 +1221,42 @@ public:
             case Algorithm::Dense:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Plate:
                 processFdn(filtL, filtR, kPlateBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Mod:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled,
                            std::clamp(finiteOr(modDepthPercent, 0.0f) * 0.01f, 0.0f, 1.0f) * kModMaxDepthSamples,
                            0.0f, 2.0f, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Shimmer:
                 processFdn(filtL, filtR, kDenseBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f,
                            std::clamp(finiteOr(shimAmountPercent, 0.0f) * 0.01f, 0.0f, 1.0f) * kShimMaxFeedbackGain,
                            shimRatio, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Chamber:
                 processFdn(filtL, filtR, kChamberBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Room:
                 processFdn(filtL, filtR, kRoomBaseDelays, sizeFactor, safeDecay,
                            dampAlpha, srRatio, lofiEnabled, 0.0f, 0.0f, 2.0f, outL, outR,
-                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult);
+                           modRateHz, diffusionPercent, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
                 break;
             case Algorithm::Metal:
-                processMetal(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
+                processMetal(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR, lofiSteps);
                 break;
             case Algorithm::Spring:
-                processSpring(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR);
+                processSpring(filtL, filtR, sizeFactor, safeDecay, dampAlpha, srRatio, lofiEnabled, outL, outR, lofiSteps);
                 break;
             case Algorithm::Conv:
             default:
@@ -1212,7 +1363,8 @@ private:
                            float diffusionPercent = 100.0f,
                            float decayLowMult = 1.0f,
                            float decayMidMult = 1.0f,
-                           float decayHighMult = 1.0f) noexcept
+                           float decayHighMult = 1.0f,
+                           float lofiSteps = 384.0f) noexcept
     {
         // v1.3.1 tail-silence fast path: the core is skipped only after
         // the input has been silent AND the observed output stayed below
@@ -1235,6 +1387,30 @@ private:
                 flushDenormalState();
             if (fdnSilentRun < (1 << 20))
                 ++fdnSilentRun;
+            // v1.6.2 (S-1): this early return skips the shimmer gain
+            // computation below, so update the display values here
+            // too instead of leaving the last computed values frozen
+            // while the tail is silent. The gain depends only on the
+            // knob and the cached line gains, not on the signal, so it
+            // stays meaningful here; the cached gains are only
+            // refreshed in the processing branch, so a Size / Decay
+            // change made while the tail is silent shows the previous
+            // cap until sound resumes (display only). Mirrors the
+            // shimGain > 0 / == 0 branches below.
+            if (shimGain > 0.0f)
+            {
+                float maxLineGain = 0.0f;
+                for (int i = 0; i < 8; ++i)
+                    maxLineGain = std::max(maxLineGain, cachedFdnG[static_cast<size_t>(i)]);
+                const float cap = kShimStabilityFactor * (1.0f - maxLineGain);
+                lastEffectiveShimGain = std::min(1.0f, shimGain / kShimMaxFeedbackGain) * cap;
+                shimSkipped = (lastEffectiveShimGain < 0.001f);
+            }
+            else
+            {
+                lastEffectiveShimGain = 0.0f;
+                shimSkipped = false;
+            }
             ++fdnFastPathSkips;
             outL = 0.0f;
             outR = 0.0f;
@@ -1314,6 +1490,37 @@ private:
             fdnMaxLenSamples = static_cast<int>(std::ceil(maxLen)) + 16;
         }
 
+        // v1.6.2 (F4): glide the read positions toward the cached
+        // (target) lengths instead of jumping, so a same-core
+        // algorithm switch (a different delay table) keeps the tail
+        // instead of clicking. The lines are never zeroed; only the
+        // read position moves, a few ms at a time. After a reset the
+        // reads snap to the targets (the lines are empty then).
+        if (!fdnReadLenInit)
+        {
+            fdnReadLen = cachedFdnLen;
+            fdnReadLenInit = true;
+        }
+        else
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                const float target = cachedFdnLen[static_cast<size_t>(i)];
+                float cur = fdnReadLen[static_cast<size_t>(i)];
+                const float diff = target - cur;
+                // Exact-zero test without == (see bandGainRatio):
+                // diff is finiteOr-guarded by the caller, so
+                // < 0 || > 0 is an exact non-zero test.
+                if (diff < 0.0f || diff > 0.0f)
+                {
+                    cur += diff * fdnLenGlideAlpha;
+                    if (std::abs(target - cur) < 0.001f)
+                        cur = target;
+                    fdnReadLen[static_cast<size_t>(i)] = cur;
+                }
+            }
+        }
+
         if (modDepthSamples > 0.0f)
         {
             const float phaseStep = 2.0f * 3.14159265358979323846f * safeModRateHz / static_cast<float>(sampleRate);
@@ -1328,7 +1535,9 @@ private:
         std::array<float, 8> dOut {};
         for (int i = 0; i < 8; ++i)
         {
-            float readPos = cachedFdnLen[static_cast<size_t>(i)];
+            // v1.6.2 (F4): the gliding read position, not the cached
+            // target length (see the glide above).
+            float readPos = fdnReadLen[static_cast<size_t>(i)];
             if (modDepthSamples > 0.0f)
                 readPos += modDepthSamples * sinLfo(modPhase[static_cast<size_t>(i)]);
             const float raw = fdnDelays[static_cast<size_t>(i)].readLinear(readPos);
@@ -1352,10 +1561,17 @@ private:
 
         if (lofiEnabled)
         {
+            // v1.6.2 (F12): low-pass at the hold rate's Nyquist
+            // before the hold, so the hold does not fold ultrasonic
+            // content down into the audible band. The filter runs
+            // every sample (not just on hold updates), and only
+            // while Lo-Fi is on, so the non-Lo-Fi path is untouched.
+            for (int i = 0; i < 8; ++i)
+                dOut[static_cast<size_t>(i)] = lofiAaFdn[static_cast<size_t>(i)].process(dOut[static_cast<size_t>(i)], lofiAaAlpha);
             if (lofiCounterFdn == 0)
             {
                 for (int i = 0; i < 8; ++i)
-                    lofiHoldFdn[static_cast<size_t>(i)] = quantizeLoFi(dOut[static_cast<size_t>(i)]);
+                    lofiHoldFdn[static_cast<size_t>(i)] = quantizeLoFi(dOut[static_cast<size_t>(i)], lofiSteps);
             }
             if (++lofiCounterFdn >= lofiHoldInterval)
                 lofiCounterFdn = 0;
@@ -1483,10 +1699,16 @@ private:
             // grow with the line feedback gains, so the shifter gain is scaled
             // down as the largest line gain approaches 1. Without this the loop
             // runs away at long decays (see kShimStabilityFactor).
+            // v1.6.2 (F2): the knob is normalized to the cap: 100% means
+            // "the most this Size / Decay allows", so 100% is the cap
+            // itself instead of a request the cap then cuts to ~3% of.
             float maxLineGain = 0.0f;
             for (int i = 0; i < 8; ++i)
                 maxLineGain = std::max(maxLineGain, cachedFdnG[static_cast<size_t>(i)]);
-            const float safeShimGain = std::min(shimGain, kShimStabilityFactor * (1.0f - maxLineGain));
+            const float cap = kShimStabilityFactor * (1.0f - maxLineGain);
+            const float safeShimGain = std::min(1.0f, shimGain / kShimMaxFeedbackGain) * cap;
+            lastEffectiveShimGain = safeShimGain;
+            shimSkipped = (safeShimGain < 0.001f);
 
             // Two alternating taps with a raised-cosine crossfade: as the phase
             // advances, each tap's delay sweeps from L down to 0, so the output
@@ -1538,13 +1760,16 @@ private:
         {
             shimFbL = 0.0f;
             shimFbR = 0.0f;
+            lastEffectiveShimGain = 0.0f;
+            shimSkipped = false;
         }
     }
 
     SDVERB_FORCE_INLINE void processMetal(float inL, float inR,
                              float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                              bool lofiEnabled,
-                             float& outL, float& outR) noexcept
+                             float& outL, float& outR,
+                             float lofiSteps = 384.0f) noexcept
     {
         // v1.3.1 tail-silence fast path (same rule as the FDN core:
         // silent input and quiet output for longer than the longest line).
@@ -1644,10 +1869,13 @@ private:
 
             if (lofiEnabled)
             {
+                // v1.6.2 (F12): anti-alias before the hold (see processFdn)
+                dampL = lofiAaMetalL[static_cast<size_t>(i)].process(dampL, lofiAaAlpha);
+                dampR = lofiAaMetalR[static_cast<size_t>(i)].process(dampR, lofiAaAlpha);
                 if (updateLofiMetal)
                 {
-                    lofiHoldMetalL[static_cast<size_t>(i)] = quantizeLoFi(dampL);
-                    lofiHoldMetalR[static_cast<size_t>(i)] = quantizeLoFi(dampR);
+                    lofiHoldMetalL[static_cast<size_t>(i)] = quantizeLoFi(dampL, lofiSteps);
+                    lofiHoldMetalR[static_cast<size_t>(i)] = quantizeLoFi(dampR, lofiSteps);
                 }
                 dampL = lofiHoldMetalL[static_cast<size_t>(i)];
                 dampR = lofiHoldMetalR[static_cast<size_t>(i)];
@@ -1735,7 +1963,8 @@ private:
     SDVERB_FORCE_INLINE void processSpring(float inL, float inR,
                               float sizeFactor, float decaySec, float dampAlpha, float srRatio,
                               bool lofiEnabled,
-                              float& outL, float& outR) noexcept
+                              float& outL, float& outR,
+                              float lofiSteps = 384.0f) noexcept
     {
         // v1.3.1 tail-silence fast path (same rule as the FDN core:
         // silent input and quiet output for longer than the longest line).
@@ -1838,10 +2067,13 @@ private:
 
             if (lofiEnabled)
             {
+                // v1.6.2 (F12): anti-alias before the hold (see processFdn)
+                dampL = lofiAaSpringL[static_cast<size_t>(i)].process(dampL, lofiAaAlpha);
+                dampR = lofiAaSpringR[static_cast<size_t>(i)].process(dampR, lofiAaAlpha);
                 if (updateLofiSpring)
                 {
-                    lofiHoldSpringL[static_cast<size_t>(i)] = quantizeLoFi(dampL);
-                    lofiHoldSpringR[static_cast<size_t>(i)] = quantizeLoFi(dampR);
+                    lofiHoldSpringL[static_cast<size_t>(i)] = quantizeLoFi(dampL, lofiSteps);
+                    lofiHoldSpringR[static_cast<size_t>(i)] = quantizeLoFi(dampR, lofiSteps);
                 }
                 dampL = lofiHoldSpringL[static_cast<size_t>(i)];
                 dampR = lofiHoldSpringR[static_cast<size_t>(i)];
@@ -1961,6 +2193,17 @@ private:
     std::array<float, 8> cachedFdnLen {};
     std::array<float, 8> cachedFdnG {};
 
+    // v1.6.2 (F4): the read positions actually in use. They glide
+    // toward cachedFdnLen (the targets) with a ~3 ms one-pole
+    // instead of jumping when the delay table changes, so a
+    // same-core algorithm switch keeps the tail. After a reset the
+    // reads snap to the targets (the lines are empty then anyway).
+    // fdnReadLenInit is false until the first processFdn call after
+    // a reset (or prepare).
+    std::array<float, 8> fdnReadLen {};
+    bool fdnReadLenInit = false;
+    float fdnLenGlideAlpha = 0.0075f;
+
     // v1.5.0 band Decay: per-line allpass crossover sections
     // (200 Hz section feeding a 2 kHz section, see
     // kBandLowCutoffHz) and per-line per-band feedback-gain ratios
@@ -2022,14 +2265,27 @@ private:
 
     // Feedback Lo-Fi state
     int lofiHoldInterval = 3;
+    float lofiAaAlpha = 0.5f; // v1.6.2 (F12): 1-pole at the hold rate's Nyquist (~7.35 kHz)
     int lofiCounterFdn = 0;
     std::array<float, 8> lofiHoldFdn {};
+    std::array<OnePoleLPF, 8> lofiAaFdn {}; // v1.6.2 (F12): anti-alias before the hold
     int lofiCounterMetal = 0;
     std::array<float, 4> lofiHoldMetalL {};
     std::array<float, 4> lofiHoldMetalR {};
+    std::array<OnePoleLPF, 4> lofiAaMetalL {}; // v1.6.2 (F12)
+    std::array<OnePoleLPF, 4> lofiAaMetalR {}; // v1.6.2 (F12)
     int lofiCounterSpring = 0;
     std::array<float, 4> lofiHoldSpringL {};
     std::array<float, 4> lofiHoldSpringR {};
+    std::array<OnePoleLPF, 4> lofiAaSpringL {}; // v1.6.2 (F12)
+    std::array<OnePoleLPF, 4> lofiAaSpringR {}; // v1.6.2 (F12)
+
+    // v1.6.2 (F2): last effective shimmer gain after the stability
+    // cap, and whether the shifter read is currently skipped
+    // (effective gain below 0.001). Written by processFdn on the
+    // audio thread only; the processor mirrors them into atomics.
+    float lastEffectiveShimGain = 0.0f;
+    bool shimSkipped = false;
 };
 
 } // namespace sdverb

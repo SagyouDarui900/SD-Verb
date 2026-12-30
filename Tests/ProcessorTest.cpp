@@ -699,55 +699,74 @@ void testV130Integration()
         CHECK(withEr > withoutEr);
     }
 
-    // 2-Stage ducking ducks more than Single at Width 0% (width boost
-    // cannot inflate the result there): feed a loud constant dry signal
-    // and compare the wet output energy over 0.5 s
+    // 2-Stage ducking returns more slowly than Single (v1.6.2, F6:
+    // the second stage is a separate release, not a widening, so
+    // the two modes agree while the input stays loud and differ
+    // only in the return): feed a loud constant dry signal for
+    // 0.5 s, then silence, and compare the wet output energy in
+    // the 100-300 ms window after the dry stops. 2-Stage holds
+    // the duck down longer, so its tail energy there is lower.
+    // Ratio 4 here so the duck actually engages (ratio 1.0 is no
+    // reduction in the v1.6.2 law).
     {
-        auto duckEnergy = [](float duckMode)
+        auto duckReturnEnergy = [](float duckMode)
         {
             SDVerbAudioProcessor proc;
             setParam(proc, "algo", 0.0f);
             setParam(proc, "mix", 100.0f);
             setParam(proc, "gate_enabled", 0.0f);
             setParam(proc, "duck_amount", 100.0f);
+            setParam(proc, "duck_thresh", -36.0f);
+            setParam(proc, "duck_ratio", 4.0f);
             setParam(proc, "duck_mode", duckMode);
             setParam(proc, "decay", 1.0f);
             setParam(proc, "size", 50.0f);
             setParam(proc, "damping", 0.0f);
             setParam(proc, "lofi_enabled", 0.0f);
             setParam(proc, "predelay", 0.0f);
-            setParam(proc, "width", 0.0f);
+            setParam(proc, "width", 100.0f);
             proc.prepareToPlay(kSampleRate, 512);
             juce::AudioBuffer<float> buf(2, 512);
             juce::MidiBuffer midi;
             double energy = 0.0;
-            const int total = static_cast<int>(0.5 * kSampleRate);
+            const int total = static_cast<int>(1.0 * kSampleRate);
+            const int loudSamples = static_cast<int>(0.5 * kSampleRate);
+            const int winFrom = loudSamples + static_cast<int>(0.1 * kSampleRate);
+            const int winTo = loudSamples + static_cast<int>(0.3 * kSampleRate);
             for (int s0 = 0; s0 < total; s0 += 512)
             {
                 buf.clear();
-                // Loud constant dry input keeps the ducker engaged
-                for (int n = 0; n < 512; ++n)
+                if (s0 < loudSamples)
                 {
-                    buf.setSample(0, n, 0.8f);
-                    buf.setSample(1, n, 0.8f);
+                    // Loud constant dry input keeps the ducker engaged
+                    for (int n = 0; n < 512; ++n)
+                    {
+                        buf.setSample(0, n, 0.8f);
+                        buf.setSample(1, n, 0.8f);
+                    }
+                    if (s0 == 0)
+                        buf.setSample(0, 0, 1.0f);
                 }
-                if (s0 == 0)
-                    buf.setSample(0, 0, 1.0f);
                 proc.processBlock(buf, midi);
                 for (int n = 0; n < buf.getNumSamples(); ++n)
+                {
+                    const int idx = s0 + n;
+                    if (idx < winFrom || idx >= winTo)
+                        continue;
                     for (int ch = 0; ch < 2; ++ch)
                     {
                         const float v = buf.getSample(ch, n);
                         CHECK(std::isfinite(v));
                         energy += static_cast<double>(v) * v;
                     }
+                }
             }
             return energy;
         };
-        const double single = duckEnergy(0.0f);
-        const double twoStage = duckEnergy(1.0f);
-        std::cout << "  duck energy: Single=" << single << " 2-Stage=" << twoStage << "\n";
-        CHECK(twoStage < single);
+        const double single = duckReturnEnergy(0.0f);
+        const double twoStage = duckReturnEnergy(1.0f);
+        std::cout << "  duck return energy: Single=" << single << " 2-Stage=" << twoStage << "\n";
+        CHECK(twoStage < 0.7 * single);
     }
 
     std::cout << "  [OK] v1.3.0: all new params, Freeze, Decay Sync, Early Refl, 2-Stage Duck\n";
@@ -2004,33 +2023,34 @@ BurstWindows runBurstTailMode(int tailMode, int algo = 0)
 void testV150TailModes()
 {
     const auto normal = runBurstTailMode(0);
-    const auto reverse = runBurstTailMode(1);
+    const auto swell = runBurstTailMode(1);
     const auto nonlin = runBurstTailMode(2);
     std::cout << "  NORMAL  active=" << normal.activeEnergy << " hold=" << normal.holdEnergy << " late=" << normal.lateEnergy << " max=" << normal.maxAbs << "\n";
-    std::cout << "  REVERSE active=" << reverse.activeEnergy << " hold=" << reverse.holdEnergy << " late=" << reverse.lateEnergy << " max=" << reverse.maxAbs << "\n";
+    std::cout << "  SWELL   active=" << swell.activeEnergy << " hold=" << swell.holdEnergy << " late=" << swell.lateEnergy << " max=" << swell.maxAbs << "\n";
     std::cout << "  NONLIN  active=" << nonlin.activeEnergy << " hold=" << nonlin.holdEnergy << " late=" << nonlin.lateEnergy << " max=" << nonlin.maxAbs << "\n";
-    CHECK(normal.allFinite && reverse.allFinite && nonlin.allFinite);
-    CHECK(normal.maxAbs < 5.0f && reverse.maxAbs < 5.0f && nonlin.maxAbs < 5.0f);
+    CHECK(normal.allFinite && swell.allFinite && nonlin.allFinite);
+    CHECK(normal.maxAbs < 5.0f && swell.maxAbs < 5.0f && nonlin.maxAbs < 5.0f);
     CHECK(normal.activeEnergy > 1.0e-6 && normal.holdEnergy > 1.0e-6 && normal.lateEnergy > 1.0e-6);
 
-    // Reverse: the wet is suppressed while the dry burst is playing
+    // Swell: the wet is suppressed while the dry burst is playing
     // (tailGain slews to 0 in ~15 ms), then swells up after the dry stops
-    CHECK(reverse.activeEnergy < 0.3 * normal.activeEnergy);
-    CHECK(reverse.lateEnergy > 1.0e-6);
+    CHECK(swell.activeEnergy < 0.3 * normal.activeEnergy);
+    CHECK(swell.lateEnergy > 1.0e-6);
 
-    // Nonlin: full level just after the burst (hold = 40% of Decay),
-    // then a hard cut, so the late window is nearly silent
+    // Nonlin: full level just after the burst (hold = nonlin_hold_ms,
+    // default 320 ms = 40% of the 0.8 s default Decay), then a hard
+    // cut, so the late window is nearly silent
     CHECK(nonlin.holdEnergy > 0.5 * normal.holdEnergy);
     CHECK(nonlin.lateEnergy < 0.1 * normal.lateEnergy);
 
     // Same finiteness check through the CONV path (tail gain is applied
     // there too)
-    const auto convReverse = runBurstTailMode(1, 6);
-    CHECK(convReverse.allFinite);
-    CHECK(convReverse.maxAbs < 5.0f);
-    CHECK(convReverse.lateEnergy > 0.0);
+    const auto convSwell = runBurstTailMode(1, 6);
+    CHECK(convSwell.allFinite);
+    CHECK(convSwell.maxAbs < 5.0f);
+    CHECK(convSwell.lateEnergy > 0.0);
 
-    std::cout << "  [OK] v1.5.0 Reverse / Nonlin tail modes behave as designed, latency 0\n";
+    std::cout << "  [OK] v1.5.0 Swell / Nonlin tail modes behave as designed, latency 0\n";
 }
 
 void testV150Cpu()

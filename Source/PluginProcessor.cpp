@@ -73,6 +73,19 @@ SDVerbAudioProcessor::SDVerbAudioProcessor()
     duckModeParam    = apvts.getRawParameterValue("duck_mode");
     lrDelayParam     = apvts.getRawParameterValue("lr_delay");
     trigSourceParam  = apvts.getRawParameterValue("trig_source");
+    // v1.6.2 parameters
+    nonlinHoldParam  = apvts.getRawParameterValue("nonlin_hold_ms");
+    erSourceParam    = apvts.getRawParameterValue("er_source");
+    lofiStepsParam   = apvts.getRawParameterValue("lofi_steps");
+    // v1.6.2 parameters, phase C
+    decayRateParam   = apvts.getRawParameterValue("decay_rate");
+    mixLawParam      = apvts.getRawParameterValue("mix_law");
+
+    // v1.6.2 (F10): mono-output scratch (right channel of the
+    // stereo mix). Sized to the convolution buffers in
+    // prepareToPlay; 1024 samples here so an unprepared block
+    // cannot run without one.
+    monoScratchBuffer.setSize(1, 1024, false, true, false);
 
     // Rebuild the convolution IR when a relevant parameter changes
     // (ir_select / ir_reverse / size / decay / sample rate / user IR source)
@@ -311,12 +324,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f,
         juce::AudioParameterFloatAttributes().withLabel("%")));
 
-    // Tail Mode: Normal / Reverse / Nonlin (default Normal = bypass).
-    // Reverse and Nonlin are wet-envelope shapes, not a lookahead:
-    // latency stays 0 samples.
+    // Tail Mode: Normal / Swell / Nonlin (default Normal = bypass).
+    // Swell and Nonlin are wet-envelope shapes, not a lookahead:
+    // latency stays 0 samples. v1.6.2 (F1): the second choice was
+    // "REVERSE" in v1.6.1 and earlier; it is renamed "SWELL" because
+    // the processing never time-reverses anything (only the CONV
+    // ir_reverse actually reverses an IR). The index (1) is unchanged,
+    // so saved projects keep the same tail behaviour.
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("tail_mode", 1), "Tail Mode",
-        juce::StringArray { "NORMAL", "REVERSE", "NONLIN" }, 0));
+        juce::StringArray { "NORMAL", "SWELL", "NONLIN" }, 0));
 
     // Audit fix (P1): gate/ducker trigger source. Internal (default)
     // is the dry input, as before; External takes the detection
@@ -325,6 +342,47 @@ juce::AudioProcessorValueTreeState::ParameterLayout SDVerbAudioProcessor::create
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("trig_source", 1), "Trigger Source",
         juce::StringArray { "Internal", "External" }, 0));
+
+    // --- v1.6.2 parameters (appended at the end; existing order is unchanged) ---
+    // Nonlin Hold (50-2000 ms, default 320 ms = 40% of the 0.8 s
+    // default Decay): the NONLIN tail-mode hold time, no longer tied
+    // to Decay (F1), so it no longer overlaps the Gate Hold role.
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("nonlin_hold_ms", 1), "Nonlin Hold",
+        juce::NormalisableRange<float>(50.0f, 2000.0f, 1.0f), 320.0f,
+        juce::AudioParameterFloatAttributes().withLabel("ms")));
+
+    // ER Source (Dry / Filtered, default Dry = the old behaviour):
+    // Filtered runs the early reflections through a parallel HPF ->
+    // LPF at the input Low/High Cut values (no pre-delay), so the
+    // reflections follow the input band (F3).
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("er_source", 1), "ER Source",
+        juce::StringArray { "Dry", "Filtered" }, 0));
+
+    // Lo-Fi Steps (256-1024, default 384 = the old fixed quantization
+    // depth, ~8.6 bit). The anti-alias filter before the hold (F12)
+    // is always on when Lo-Fi is on; only the step count is a knob.
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("lofi_steps", 1), "Lo-Fi Steps",
+        juce::NormalisableRange<float>(256.0f, 1024.0f, 1.0f), 384.0f));
+
+    // --- v1.6.2 parameters, phase C (appended at the end; existing order is unchanged) ---
+    // Decay Rate (F7): the note value Decay Sync follows. 1/4, 1/2,
+    // 1 Bar, 2 Bars, 4 Bars, plus the legacy 10 Beats. The default
+    // is 10 Beats (index 4): the old fixed rule was 60 / BPM * 10 s,
+    // so old projects keep exactly their old Decay seconds. 4 Bars
+    // is 16 beats (8 s at 120 BPM), not 10 beats.
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("decay_rate", 1), "Decay Rate",
+        juce::StringArray { "1/4", "1/2", "1 Bar", "2 Bars", "10 Beats", "4 Bars" }, 4));
+
+    // Mix Law (F8): Linear is the default (the old behaviour,
+    // bit-identical); Equal Power uses cos/sin so an uncorrelated
+    // wet at 50% no longer sits 3 dB down.
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("mix_law", 1), "Mix Law",
+        juce::StringArray { "Linear", "Equal Power" }, 0));
 
     return { params.begin(), params.end() };
 }
@@ -346,6 +404,9 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     convInBuffer.setSize(2, convBufferSize, false, true, false);
     convOutBuffer.setSize(2, convBufferSize, false, true, false);
     convWetPost.prepare(safeSr);
+    // v1.6.2 (F10): mono-output scratch, same size as the
+    // convolution buffers (it must hold a whole host block).
+    monoScratchBuffer.setSize(1, convBufferSize, false, true, false);
     // Load the IR BEFORE prepare(): a load after prepare() is applied on a
     // background thread, so the convolver would start silent until it lands.
     // (JUCE's own convolution test uses the same load-then-prepare order.)
@@ -409,7 +470,7 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     outGainSmooth.setCurrentAndTargetValue(std::pow(10.0f, outGainParam->load() / 20.0f));
 
     // v1.5.0 Tail modes: one-pole alphas for the dry envelope follower
-    // and the wet gain slews (5 ms fast, 150 ms Reverse swell, 40 ms
+    // and the wet gain slews (5 ms fast, 150 ms Swell swell, 40 ms
     // Nonlin cut, 50 ms dry-envelope release)
     tailDryEnvReleaseAlpha = std::exp(-1.0f / (0.050f * static_cast<float>(safeSr)));
     tailGainFastAlpha  = std::exp(-1.0f / (0.005f * static_cast<float>(safeSr)));
@@ -433,6 +494,14 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     bypassFadeTotal = std::max(1, static_cast<int>(std::round(kBypassFadeMs * 0.001 * safeSr)));
     dspPrepared = true;
 
+    // v1.6.2 (F4): a fresh start has no tail to fade and no pending
+    // topology switch; the running algorithm is the parameter.
+    currentAlgoIdx = (algoParam != nullptr) ? static_cast<int>(algoParam->load()) : 0;
+    reverbEngine.setAlgorithm(algoFromIndex(currentAlgoIdx));
+    algoFadeState = AlgoFadeState::None;
+    algoFadeRemaining = 0;
+    pendingAlgoIdx = -1;
+
     silentThresholdSamples = static_cast<int>(safeSr); // 1.0 second
     silentSampleCounter = 0;
     audioSilentAtomic.store(false, std::memory_order_relaxed);
@@ -455,8 +524,10 @@ bool SDVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     const auto& mainIn  = layouts.getMainInputChannelSet();
     const auto& mainOut = layouts.getMainOutputChannelSet();
 
-    // Output must be stereo
-    if (mainOut != juce::AudioChannelSet::stereo())
+    // v1.6.2 (F10): output can be Stereo (default) or Mono (the
+    // stereo mix is folded to 0.5 * (L + R) in processBlock).
+    if (mainOut != juce::AudioChannelSet::stereo()
+        && mainOut != juce::AudioChannelSet::mono())
         return false;
 
     // Input can be Stereo (default) or Mono (fallback)
@@ -464,14 +535,15 @@ bool SDVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
         && mainIn != juce::AudioChannelSet::mono())
         return false;
 
-    // Audit fix (P1): the sidechain bus (index 1) may be disabled
-    // or stereo. Anything else (e.g. mono sidechain) is rejected,
-    // so the trigger always has two channels when it is connected.
+    // Audit fix (P1): the sidechain bus (index 1) may be disabled,
+    // stereo or mono (v1.6.2, F10: a mono sidechain feeds the
+    // detector as L = R). Anything else is rejected.
     if (layouts.inputBuses.size() > 1)
     {
         const auto& sideIn = layouts.inputBuses[1];
         if (sideIn != juce::AudioChannelSet::disabled()
-            && sideIn != juce::AudioChannelSet::stereo())
+            && sideIn != juce::AudioChannelSet::stereo()
+            && sideIn != juce::AudioChannelSet::mono())
             return false;
     }
 
@@ -504,19 +576,20 @@ sdverb::FdnReverb::Algorithm SDVerbAudioProcessor::algoFromIndex(int idx) noexce
     }
 }
 
-// v1.5.0 Tail modes (Reverse / Nonlin): zero-latency wet-envelope
+// v1.5.0 Tail modes (Swell / Nonlin): zero-latency wet-envelope
 // shaping. The dry envelope (instant attack, 50 ms release) decides
-// whether dry input is active (above about -34 dBFS). Reverse: the wet
+// whether dry input is active (above about -34 dBFS). Swell: the wet
 // is suppressed while dry is active and swells up over ~150 ms after
 // the dry stops, using the tail already in the core. Nonlin: after the
-// dry stops the wet holds at full level for 40% of the Decay time
-// (50 ms..2 s), then cuts to silence with a ~40 ms slew. Both are
-// per-sample gains on the Wet signal only; Normal mode returns 1.0
-// without touching any state, so existing presets are bit-identical.
-float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float decaySec, int tailMode, double sampleRate)
+// dry stops the wet holds at full level for nonlin_hold_ms
+// (50 ms..2 s, v1.6.2: no longer 40% of Decay), then cuts to silence
+// with a ~40 ms slew. Both are per-sample gains on the Wet signal
+// only; Normal mode returns 1.0 without touching any state, so
+// existing presets are bit-identical.
+float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float nonlinHoldMs, int tailMode, double sampleRate)
 {
     // Sanitized so an extreme finite peak cannot hold the dry
-    // envelope (and with it the Reverse suppression) for seconds
+    // envelope (and with it the Swell suppression) for seconds
     const float xPeak = sdverb::sanitizeSample(std::max(std::abs(dryL), std::abs(dryR)));
     if (xPeak > tailDryEnv)
         tailDryEnv = xPeak;
@@ -527,7 +600,7 @@ float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float dec
     float target = 1.0f;
     float alpha = tailGainFastAlpha;
 
-    if (tailMode == 1) // Reverse
+    if (tailMode == 1) // Swell
     {
         target = dryActive ? 0.0f : 1.0f;
         alpha = (target < tailGain) ? tailGainFastAlpha : tailGainSwellAlpha;
@@ -544,7 +617,9 @@ float SDVerbAudioProcessor::updateTailModeGain(float dryL, float dryR, float dec
         {
             if (tailSamplesSinceDryEnd < (1 << 24))
                 ++tailSamplesSinceDryEnd;
-            const float holdSec = juce::jlimit(0.05f, 2.0f, 0.4f * std::max(0.05f, decaySec));
+            // v1.6.2 (F1): the hold time is the nonlin_hold_ms
+            // parameter, clamped to 50 ms..2 s as before.
+            const float holdSec = juce::jlimit(0.05f, 2.0f, std::max(0.05f, nonlinHoldMs) * 0.001f);
             const double sr = (sampleRate > 0.0) ? sampleRate : 44100.0;
             const int holdSamples = static_cast<int>(holdSec * sr);
             target = (tailSamplesSinceDryEnd < holdSamples) ? 1.0f : 0.0f;
@@ -562,28 +637,35 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     float width, float mix, bool isPlaying, float& outL, float& outR,
     float detL, float detR,
     int duckMode, float lrDelayMs,
-    float duckThreshDb, float duckRatio, float duckReleaseMs)
+    float duckThreshDb, float duckRatio, float duckReleaseMs, int mixLaw)
 {
     // 2. Envelope Follower + Gate & Hold + Ducking. The detection
     // signal is detL/detR (dry input, or the external sidechain when
     // trig_source is External); the dry signal itself is untouched.
+    // v1.6.2 (F6): 2-Stage mode is a second release stage in the
+    // ducker (fast close + slow return), passed through here as
+    // duckMode == 1; it no longer widens the tail.
     auto gdResult = gateDucker.processSample(detL, detR, gateEnabled, gateThresh, holdSamples, gateRelMs, duckAmt,
-                                             duckThreshDb, duckRatio, duckReleaseMs);
+                                             duckThreshDb, duckRatio, duckReleaseMs, duckMode == 1);
 
     const float vcaGain = gdResult.gateGain * gdResult.duckGain;
     wetL *= vcaGain;
     wetR *= vcaGain;
 
-    // 3. Stereo Width (M/S). 2-Stage ducking (v1.3.0): while the ducker is
-    // active, the second stage widens the tail further (side grows as the
-    // duck gain falls) and applies a second, shallower duck on top.
+    // 3. Stereo Width (M/S). v1.6.2 (F6): the old 2-Stage widening
+    // (side * (1 + 0.5 * duckDepth) plus a second duck on top) is
+    // gone: it doubled the Width knob, and the second stage is now
+    // a separate release in the ducker instead.
     const float w = width * 0.01f;
     float widL = 0.0f, widR = 0.0f;
-    // v1.3.1: Width 100% with Single ducking is the identity (mid + side
-    // is the left channel, mid - side is the right), so the M/S math is
-    // skipped entirely. The difference from the computed form is only
-    // float rounding (~1e-7).
-    if (duckMode == 0 && std::abs(w - 1.0f) < 1.0e-4f)
+    // v1.3.1: Width 100% is the identity (mid + side is the left
+    // channel, mid - side is the right), so the M/S math is skipped
+    // entirely. The difference from the computed form is only float
+    // rounding (~1e-7). v1.6.2 (F6): the shortcut used to be Single
+    // only because the old 2-Stage block modified the result even
+    // at Width 100%; with that widening gone the M/S math is the
+    // same in both modes, so the shortcut applies to both.
+    if (std::abs(w - 1.0f) < 1.0e-4f)
     {
         widL = wetL;
         widR = wetR;
@@ -594,19 +676,6 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
         const float side = 0.5f * (wetL - wetR);
         widL = mid + w * side;
         widR = mid - w * side;
-        if (duckMode == 1)
-        {
-            const float duckDepth = 1.0f - gdResult.duckGain;
-            if (duckDepth > 0.0f)
-            {
-                const float w2 = w * (1.0f + 0.5f * duckDepth);
-                widL = mid + w2 * side;
-                widR = mid - w2 * side;
-                const float stage2Gain = 1.0f - 0.3f * std::clamp(duckAmt * 0.01f, 0.0f, 1.0f) * duckDepth;
-                widL *= stage2Gain;
-                widR *= stage2Gain;
-            }
-        }
     }
 
     // 3b. L/R delay offset (v1.3.0): delays only the right wet channel,
@@ -619,10 +688,28 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     }
 
     // 4. Dry / Wet Mix (output gain / limiter run afterwards in
-    // applyOutputStage, as a separate pass over the finished block)
+    // applyOutputStage, as a separate pass over the finished block).
+    // v1.6.2 (F8): Linear is the default and is the old behaviour,
+    // bit-identical; Equal Power uses cos/sin so an uncorrelated
+    // wet at 50% no longer sits 3 dB down. The gains are computed
+    // per sample from the smoothed mix value, so a mix move during
+    // smoothing follows the same curve throughout. The trig calls
+    // only run in Equal Power mode; the Linear branch costs nothing
+    // extra.
     const float m = mix * 0.01f;
-    outL = (1.0f - m) * dryL + m * widL;
-    outR = (1.0f - m) * dryR + m * widR;
+    if (mixLaw == 1)
+    {
+        const float angle = m * (juce::MathConstants<float>::pi * 0.5f);
+        const float dryGain = std::cos(angle);
+        const float wetGain = std::sin(angle);
+        outL = dryGain * dryL + wetGain * widL;
+        outR = dryGain * dryR + wetGain * widR;
+    }
+    else
+    {
+        outL = (1.0f - m) * dryL + m * widL;
+        outR = (1.0f - m) * dryR + m * widR;
+    }
 
     // 5. Downsampling for 160-point GUI Envelope Scope (every 8 ms)
     const float dryAbs = std::max(std::abs(dryL), std::abs(dryR));
@@ -719,6 +806,130 @@ void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSam
     outLimGain = std::isfinite(limGain) ? limGain : 1.0f;
 }
 
+// v1.6.2 (F10): folds a finished stereo mix to mono in place:
+// outL[i] = 0.5 * (outL[i] + outR[i]). outR is the scratch buffer
+// (or the buffer's second channel in the degenerate fallback).
+static void foldStereoToMono(float* outL, const float* outR, int numSamples) noexcept
+{
+    for (int i = 0; i < numSamples; ++i)
+        outL[i] = 0.5f * (outL[i] + outR[i]);
+}
+
+// v1.6.2 (F4): the wet gain for this sample while a topology
+// change is fading (equal-power out / in), 1.0 otherwise. Advances
+// the fade by one sample; call once per output sample.
+float SDVerbAudioProcessor::nextAlgoFadeGain() noexcept
+{
+    if (algoFadeState == AlgoFadeState::None)
+        return 1.0f;
+    if (algoFadeRemaining <= 0)
+        return (algoFadeState == AlgoFadeState::FadingIn) ? 1.0f : 0.0f;
+    // t runs 0 -> 1 across the phase: the fade-out is cos (1 -> 0)
+    // and the fade-in is sin (0 -> 1), so the wet power stays flat
+    // across the swap instead of dipping linearly.
+    const float t = 1.0f - static_cast<float>(algoFadeRemaining) / static_cast<float>(algoFadeTotal);
+    --algoFadeRemaining;
+    const float halfPiT = t * 1.5707963267948966f;
+    return (algoFadeState == AlgoFadeState::FadingOut) ? std::cos(halfPiT) : std::sin(halfPiT);
+}
+
+// v1.6.2 (F4): re-evaluates the running algorithm against the
+// parameter at the start of a block.
+void SDVerbAudioProcessor::updateAlgoTransition(int targetAlgoIdx) noexcept
+{
+    const bool targetIsFdn = sdverb::FdnReverb::isFdnAlgorithm(algoFromIndex(targetAlgoIdx));
+    const bool runningIsFdn = sdverb::FdnReverb::isFdnAlgorithm(algoFromIndex(currentAlgoIdx));
+
+    if (algoFadeState == AlgoFadeState::FadingOut)
+    {
+        // The fade-out is still running: the user may have changed
+        // their mind. Back to the running algorithm cancels it;
+        // another FDN-family target switches at once instead;
+        // another topology just retargets the pending switch.
+        if (targetAlgoIdx == currentAlgoIdx)
+        {
+            algoFadeState = AlgoFadeState::None;
+            algoFadeRemaining = 0;
+            pendingAlgoIdx = -1;
+        }
+        else if (targetIsFdn && runningIsFdn)
+        {
+            algoFadeState = AlgoFadeState::None;
+            algoFadeRemaining = 0;
+            pendingAlgoIdx = -1;
+            reverbEngine.setAlgorithm(algoFromIndex(targetAlgoIdx));
+            currentAlgoIdx = targetAlgoIdx;
+        }
+        else
+        {
+            pendingAlgoIdx = targetAlgoIdx;
+        }
+        return;
+    }
+    if (algoFadeState == AlgoFadeState::FadingIn)
+    {
+        // Let the fade-in finish; the next block picks up any new
+        // target (at most ~8 ms + one block later).
+        return;
+    }
+    if (targetAlgoIdx == currentAlgoIdx)
+        return;
+    if (targetIsFdn && runningIsFdn)
+    {
+        // Same FDN core: switch at once, the engine keeps the tail
+        // and glides the read positions to the new table.
+        reverbEngine.setAlgorithm(algoFromIndex(targetAlgoIdx));
+        currentAlgoIdx = targetAlgoIdx;
+        return;
+    }
+    // Topology change: fade the wet out first; the core swaps at
+    // the next block boundary (finalizeAlgoTransition).
+    const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+    algoFadeTotal = std::max(1, static_cast<int>(std::round(static_cast<double>(kAlgoFadeMs) * 0.001 * sr)));
+    algoFadeRemaining = algoFadeTotal;
+    pendingAlgoIdx = targetAlgoIdx;
+    algoFadeState = AlgoFadeState::FadingOut;
+}
+
+// v1.6.2 (F4): completes a finished fade phase at a block boundary.
+void SDVerbAudioProcessor::finalizeAlgoTransition() noexcept
+{
+    if (algoFadeState == AlgoFadeState::FadingOut && algoFadeRemaining <= 0)
+    {
+        // Fade-out done: swap and reset the core behind the
+        // silence, then fade the new core in.
+        switchAlgorithmCore(pendingAlgoIdx);
+        currentAlgoIdx = pendingAlgoIdx;
+        pendingAlgoIdx = -1;
+        algoFadeState = AlgoFadeState::FadingIn;
+        algoFadeRemaining = algoFadeTotal;
+    }
+    else if (algoFadeState == AlgoFadeState::FadingIn && algoFadeRemaining <= 0)
+    {
+        algoFadeState = AlgoFadeState::None;
+        pendingAlgoIdx = -1;
+    }
+}
+
+// v1.6.2 (F4): switches the running core to a new topology and
+// resets it. Only called behind the fade-out, never mid-block.
+void SDVerbAudioProcessor::switchAlgorithmCore(int newAlgoIdx) noexcept
+{
+    reverbEngine.setAlgorithm(algoFromIndex(newAlgoIdx));
+    // A topology change resets the core even if setAlgorithm would
+    // not: the pre-delay line and the input filters are cleared too,
+    // so no stale input drains through the new core, and the
+    // convolver drops the old tail (the fade-out already silenced
+    // it). The convolution IR itself is not rebuilt here: the timer
+    // rebuilds it off the audio thread, and until it lands the
+    // convolver keeps sounding the old IR.
+    reverbEngine.reset();
+    convolution.reset();
+    convWetPost.reset();
+    freezeExhausted = false;
+    freezeSilentCounter = 0;
+}
+
 void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -736,7 +947,7 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const int numMainInputChannels = getChannelCountOfBus(true, 0);
     const int numOutputChannels = getTotalNumOutputChannels();
 
-    if (numOutputChannels < 2 || numMainInputChannels < 1 || numSamples == 0)
+    if (numOutputChannels < 1 || numMainInputChannels < 1 || numSamples == 0)
         return;
 
     // Audit fix (P1): external trigger from the sidechain bus via
@@ -745,18 +956,32 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     // channels. With no sidechain connected, External falls back to
     // the dry input, so the parameter alone never silences the gate.
     const bool trigExternal = (trigSourceParam != nullptr) && (trigSourceParam->load() >= 0.5f);
-    const auto sidechainBus = (getBusCount(true) > 1 && getChannelCountOfBus(true, 1) >= 2)
+    const auto sidechainBus = (getBusCount(true) > 1 && getChannelCountOfBus(true, 1) >= 1)
         ? getBusBuffer(buffer, true, 1)
         : juce::AudioBuffer<float>();
-    const bool sidechainConnected = (sidechainBus.getNumChannels() >= 2 && sidechainBus.getNumSamples() >= numSamples);
+    const bool sidechainConnected = (sidechainBus.getNumChannels() >= 1 && sidechainBus.getNumSamples() >= numSamples);
     const bool useExtTrig = trigExternal && sidechainConnected;
+    // v1.6.2 (F10): a mono sidechain feeds the detector as L = R.
     const float* trigL = useExtTrig ? sidechainBus.getReadPointer(0) : nullptr;
-    const float* trigR = useExtTrig ? sidechainBus.getReadPointer(1) : nullptr;
+    const float* trigR = useExtTrig
+        ? (sidechainBus.getNumChannels() >= 2 ? sidechainBus.getReadPointer(1) : trigL)
+        : nullptr;
+    // v1.6.2 (F5): External with no sidechain connected falls back
+    // to the dry input; the flag below says so instead of staying
+    // silent about it (same pattern as the missing-IR flag).
+    extTrigFallbackAtomic.store(trigExternal && !sidechainConnected, std::memory_order_relaxed);
 
-    // Algorithm selection (auto-flushes buffers on change)
+    // v1.6.2 (F4): algorithm selection. The running algorithm is
+    // currentAlgoIdx, not the parameter: a same-family FDN switch
+    // (DENSE / PLATE / MOD / SHIMMER / CHAMBER / ROOM) moves at
+    // once with the tail kept (the engine glides the read
+    // positions), while a topology change (FDN <-> Schroeder <->
+    // CONV) fades the wet out, swaps the core at the next block
+    // boundary and fades back in (see finalizeAlgoTransition,
+    // called at the end of each path below).
     const int algoIdx = static_cast<int>(algoParam->load());
-    reverbEngine.setAlgorithm(algoFromIndex(algoIdx));
-    const bool isConv = (algoIdx == static_cast<int>(sdverb::FdnReverb::Algorithm::Conv));
+    updateAlgoTransition(algoIdx);
+    const bool isConv = (currentAlgoIdx == static_cast<int>(sdverb::FdnReverb::Algorithm::Conv));
 
     // Shimmer interval ratio (+12 / +7 / +19 semitones)
     const int shimIntervalIdx = juce::jlimit(0, 2, static_cast<int>(shimIntervalParam->load()));
@@ -804,9 +1029,13 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const float decayMidMult  = decayMidParam->load();
     const float decayHighMult = decayHighParam->load();
     const int   tailMode      = juce::jlimit(0, 2, static_cast<int>(tailModeParam->load()));
+    // v1.6.2 block-constant parameters (F1 / F3 / F12)
+    const float nonlinHoldMs  = (nonlinHoldParam != nullptr) ? nonlinHoldParam->load() : 320.0f;
+    const int   erSource      = juce::jlimit(0, 1, static_cast<int>((erSourceParam != nullptr) ? erSourceParam->load() : 0.0f));
+    const float lofiSteps     = (lofiStepsParam != nullptr) ? lofiStepsParam->load() : 384.0f;
 
     // Tail-mode state reset on every mode change (including
-    // NORMAL -> Reverse / Nonlin and Reverse <-> Nonlin):
+    // NORMAL -> Swell / Nonlin and Swell <-> Nonlin):
     // updateTailModeGain() only runs while a mode is engaged, so
     // without this the gain / envelope / hold counter would resume
     // from whatever an earlier engagement left behind (e.g. Nonlin
@@ -831,6 +1060,11 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const bool freezeOn     = freezeParam->load() >= 0.5f;
     const bool bpmHostOn    = bpmHostParam->load() >= 0.5f;
     const int  duckMode     = juce::jlimit(0, 1, static_cast<int>(duckModeParam->load()));
+    // v1.6.2 (F7): the Decay Sync note value (default 4 = 10 beats =
+    // the old fixed rule). v1.6.2 (F8): the mix law (0 = Linear,
+    // 1 = Equal Power).
+    const int  decayRateIdx = juce::jlimit(0, 5, static_cast<int>(decayRateParam->load()));
+    const int  mixLaw       = juce::jlimit(0, 1, static_cast<int>(mixLawParam->load()));
 
     // Retrieve DAW BPM and transport playing state. v1.3.0: when "Use Host
     // BPM" is off (or the host gives no BPM), the Manual BPM knob is used.
@@ -857,16 +1091,41 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     const double effBpm = (bpmHostOn && hostBpmValid) ? bpm : manualBpm;
     bpm = effBpm;
     lastBpmAtomic.store(bpm, std::memory_order_relaxed);
-    // Decay Sync (v1.3.0): 60 / BPM * 10 s, capped at 10.0 s (see RateTables)
-    const float syncDecaySec = sdverb::decaySyncSeconds(bpm);
-    // v1.5.0: block-constant Decay for the Tail-mode hold time (the
-    // per-sample smoothed curDecay is only used inside the FDN loop)
-    const float tailDecaySec = decaySync ? syncDecaySec : decayParam->load();
+    // Decay Sync (v1.3.0): 60 / BPM * beats, capped at 10.0 s (see
+    // RateTables). The beat count is the decay_rate parameter
+    // (v1.6.2, F7); the default 10 beats is the old fixed rule.
+    const float syncDecaySec = sdverb::decaySyncSeconds(bpm, decayRateIdx);
 
     const float* inL = buffer.getReadPointer(0);
     const float* inR = (numMainInputChannels >= 2) ? buffer.getReadPointer(1) : inL;
+    // v1.6.2 (F10): mono output still runs the stereo mix, then
+    // folds it to 0.5 * (L + R) after the output stage (at the end
+    // of each path below). The right channel goes to the scratch
+    // buffer (sized in prepareToPlay); if it ever cannot hold the
+    // block, the buffer's second channel is used when it is the
+    // main right input (stereo main input), and the left channel
+    // itself as a last resort (mono input, unprepared: the fold
+    // then keeps the left mix).
+    // v1.6.2 (S-B2): with a mono main input the buffer's channel 1
+    // is the sidechain left, not the main right, so it must never
+    // be used as the right mix: writing the mix there would
+    // corrupt the detector's trigger signal mid-block.
+    const bool monoOut = (numOutputChannels < 2);
     float* outL = buffer.getWritePointer(0);
-    float* outR = buffer.getWritePointer(1);
+    float* outR = nullptr;
+    if (monoOut)
+    {
+        if (monoScratchBuffer.getNumSamples() >= numSamples)
+            outR = monoScratchBuffer.getWritePointer(0);
+        else if (numMainInputChannels >= 2 && buffer.getNumChannels() >= 2)
+            outR = buffer.getWritePointer(1);
+        else
+            outR = outL;
+    }
+    else
+    {
+        outR = buffer.getWritePointer(1);
+    }
 
     const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
 
@@ -887,6 +1146,12 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         // has not touched yet, so the chunked processing is safe.
         sdverb::GateDucker::ProcessResult lastGdResult {};
 
+        // v1.6.2 (F3): the input-filter values of the last phase-A
+        // sample, for the Filtered ER source in phase C (phase C
+        // does not advance the input smoothers itself).
+        float lastHpf = inHpfParam->load();
+        float lastLpf = inLpfParam->load();
+
         for (int chunkStart = 0; chunkStart < numSamples; chunkStart += convBufferSize)
         {
             const int chunkSamples = std::min(convBufferSize, numSamples - chunkStart);
@@ -901,6 +1166,8 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 const float curPredelay = pdlySync ? syncPreDelayMs : predelaySmooth.getNextValue();
                 const float curHpf = inHpfSmooth.getNextValue();
                 const float curLpf = inLpfSmooth.getNextValue();
+                lastHpf = curHpf;
+                lastLpf = curLpf;
                 // Size / Decay shape the IR (rebuilt off the audio thread),
                 // so their smoothers are only advanced here to track targets
                 sizeSmooth.getNextValue();
@@ -962,17 +1229,24 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                     convWetPost.reset();
                 }
                 const float dampAlpha = reverbEngine.getDampingAlpha(curDamping);
-                convWetPost.processSample(wetL, wetR, dampAlpha, lofiEnabled, wetL, wetR);
+                convWetPost.processSample(wetL, wetR, dampAlpha, lofiEnabled, wetL, wetR, lofiSteps);
 
                 // v1.3.0 wet path: early reflections + wet-only EQ (Freeze is
                 // not applied to CONV: the IR tail cannot be held by the core)
                 // v1.3.1: both are skipped at their bypass values (ER 0%,
                 // WetEq at its defaults), so the default CONV path pays no
                 // wet-path cost at all.
+                // v1.6.2 (F3): the ER source select (Dry / Filtered).
+                // v1.6.2 (S-4): the ER filters only run for the
+                // Filtered source, so skip the coefficient update
+                // while Dry (the states are reset on the Dry ->
+                // Filtered switch in processWithSource()).
                 if (curErAmount > 0.0f)
                 {
                     float erL = 0.0f, erR = 0.0f;
-                    earlyRefl.process(dryL, dryR, curErAmount, erBalancePct, erSizeFactor, erL, erR);
+                    if (erSource == 1)
+                        earlyRefl.updateErFilters(lastHpf, lastLpf);
+                    earlyRefl.processWithSource(dryL, dryR, erSource == 1, curErAmount, erBalancePct, erSizeFactor, erL, erR);
                     wetL += erL;
                     wetR += erR;
                 }
@@ -984,10 +1258,17 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                 if (!wetEq.isBypassed())
                     wetEq.processSample(wetL, wetR, wetL, wetR);
 
-                // v1.5.0 Tail mode (Reverse / Nonlin), same as the FDN path
+                // v1.6.2 (F4): topology-change crossfade: the wet
+                // (not the dry) fades out / in around the core swap.
+                // 1.0 outside a transition; one call per output sample.
+                const float fadeGain = nextAlgoFadeGain();
+                wetL *= fadeGain;
+                wetR *= fadeGain;
+
+                // v1.5.0 Tail mode (Swell / Nonlin), same as the FDN path
                 if (tailMode != 0)
                 {
-                    const float tg = updateTailModeGain(dryL, dryR, tailDecaySec, tailMode, sr);
+                    const float tg = updateTailModeGain(dryL, dryR, nonlinHoldMs, tailMode, sr);
                     wetL *= tg;
                     wetR *= tg;
                 }
@@ -999,16 +1280,27 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                                                useExtTrig ? trigL[idx] : dryL,
                                                useExtTrig ? trigR[idx] : dryR,
                                                duckMode, curLrDelay,
-                                               duckThreshDb, duckRatio, duckReleaseMs);
+                                               duckThreshDb, duckRatio, duckReleaseMs, mixLaw);
             }
 
             // v1.4.0 output stage for this chunk
             applyOutputStage(outL + chunkStart, outR + chunkStart, chunkSamples, outLimitOn);
         }
 
+        // v1.6.2 (F10): mono output folds the finished stereo mix
+        // to 0.5 * (L + R) in place.
+        if (monoOut)
+            foldStereoToMono(outL, outR, numSamples);
+        // v1.6.2 (F4): a finished fade-out swaps the core here, at
+        // the block boundary, and starts the fade-in.
+        finalizeAlgoTransition();
+
         gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
         duckGainAtomic.store(lastGdResult.duckGain, std::memory_order_relaxed);
         audioSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_relaxed);
+        // v1.6.2 (F2): the shimmer core does not run on the CONV path
+        shimSkippedAtomic.store(false, std::memory_order_relaxed);
+        effectiveShimGainAtomic.store(0.0f, std::memory_order_relaxed);
         return;
     }
 
@@ -1072,7 +1364,7 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         {
             reverbEngine.processSample(coreInL, coreInR, curPredelay, curSize, coreDecay, curDamping,
                                        lofiEnabled, wetL, wetR, curModDepth, curShimAmount, shimRatio,
-                                       modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult);
+                                       modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult, lofiSteps);
             if (freezeOn)
             {
                 const float wetPeak = std::max(std::abs(wetL), std::abs(wetR));
@@ -1110,7 +1402,14 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         if (curErAmount > 0.0f)
         {
             float erL = 0.0f, erR = 0.0f;
-            earlyRefl.process(dryL, dryR, curErAmount, erBalancePct, erSizeFactor, erL, erR);
+            // v1.6.2 (F3): the ER source select (Dry / Filtered)
+            // v1.6.2 (S-4): the ER filters only run for the
+            // Filtered source, so skip the coefficient update
+            // while Dry (the states are reset on the Dry ->
+            // Filtered switch in processWithSource()).
+            if (erSource == 1)
+                earlyRefl.updateErFilters(curHpf, curLpf);
+            earlyRefl.processWithSource(dryL, dryR, erSource == 1, curErAmount, erBalancePct, erSizeFactor, erL, erR);
             wetL += erL;
             wetR += erR;
         }
@@ -1118,11 +1417,22 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         if (!wetEq.isBypassed())
             wetEq.processSample(wetL, wetR, wetL, wetR);
 
-        // 1c. v1.5.0 Tail mode (Reverse / Nonlin): wet-envelope shaping.
+        // v1.6.2 (F4): topology-change crossfade: the wet (not the
+        // dry) fades out / in around the core swap. 1.0 outside a
+        // transition; one call per output sample.
+        // v1.6.2 (S-B1): the fade is applied after the ER and the
+        // wet EQ, so the whole wet fades (the same order as the
+        // CONV path); fading the core output first would leave
+        // the ER unfaded.
+        const float fadeGain = nextAlgoFadeGain();
+        wetL *= fadeGain;
+        wetR *= fadeGain;
+
+        // 1c. v1.5.0 Tail mode (Swell / Nonlin): wet-envelope shaping.
         // Normal mode is a pass-through (no per-sample work).
         if (tailMode != 0)
         {
-            const float tg = updateTailModeGain(dryL, dryR, tailDecaySec, tailMode, sr);
+            const float tg = updateTailModeGain(dryL, dryR, nonlinHoldMs, tailMode, sr);
             wetL *= tg;
             wetR *= tg;
         }
@@ -1135,15 +1445,27 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
                                        useExtTrig ? trigL[i] : dryL,
                                        useExtTrig ? trigR[i] : dryR,
                                        duckMode, curLrDelay,
-                                       duckThreshDb, duckRatio, duckReleaseMs);
+                                       duckThreshDb, duckRatio, duckReleaseMs, mixLaw);
     }
 
     // v1.4.0 output stage for the finished block
     applyOutputStage(outL, outR, numSamples, outLimitOn);
 
+    // v1.6.2 (F10): mono output folds the finished stereo mix to
+    // 0.5 * (L + R) in place.
+    if (monoOut)
+        foldStereoToMono(outL, outR, numSamples);
+    // v1.6.2 (F4): a finished fade-out swaps the core here, at the
+    // block boundary, and starts the fade-in.
+    finalizeAlgoTransition();
+
     gateStateAtomic.store(static_cast<int>(lastGdResult.state), std::memory_order_relaxed);
     duckGainAtomic.store(lastGdResult.duckGain, std::memory_order_relaxed);
     audioSilentAtomic.store(silentSampleCounter >= silentThresholdSamples, std::memory_order_relaxed);
+    // v1.6.2 (F2): mirror the shimmer effective gain / skip flag
+    // from the FDN core for the editor.
+    shimSkippedAtomic.store(reverbEngine.isShimmerSkipped(), std::memory_order_relaxed);
+    effectiveShimGainAtomic.store(reverbEngine.getEffectiveShimGain(), std::memory_order_relaxed);
 }
 
 void SDVerbAudioProcessor::resetDspState()
@@ -1173,6 +1495,19 @@ void SDVerbAudioProcessor::resetDspState()
     scopeFifo.reset();
     // The fade state is done: the tail is gone.
     bypassFadeRemaining = 0;
+    // v1.6.2 (F4): the bypass fade is done and the core is reset,
+    // so no topology transition may be pending; the running
+    // algorithm re-syncs to the parameter (the next processBlock
+    // would otherwise start a fade-out of silence).
+    algoFadeState = AlgoFadeState::None;
+    algoFadeRemaining = 0;
+    pendingAlgoIdx = -1;
+    currentAlgoIdx = (algoParam != nullptr) ? static_cast<int>(algoParam->load()) : 0;
+    reverbEngine.setAlgorithm(algoFromIndex(currentAlgoIdx));
+    // v1.6.2 (F5): the trigger fallback flag is cleared with the
+    // rest of the DSP state (it is re-evaluated on the next
+    // processBlock).
+    extTrigFallbackAtomic.store(false, std::memory_order_relaxed);
 }
 
 void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -1187,6 +1522,18 @@ void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
     const int numOutputChannels = getTotalNumOutputChannels();
     if (numSamples == 0 || numOutputChannels < 1)
         return;
+
+    // v1.6.2 (S-B6): keep the trigger fallback flag fresh while
+    // bypassed, too: processBlock does not run, so without this the
+    // editor's TRIG: EXT (INT) display would hold the pre-bypass
+    // value. The same connection test as in processBlock; the audio
+    // path is untouched.
+    {
+        const bool trigExternal = (trigSourceParam != nullptr) && (trigSourceParam->load() >= 0.5f);
+        const bool sidechainConnected = (getBusCount(true) > 1 && getChannelCountOfBus(true, 1) >= 1)
+            && getBusBuffer(buffer, true, 1).getNumSamples() >= numSamples;
+        extTrigFallbackAtomic.store(trigExternal && !sidechainConnected, std::memory_order_relaxed);
+    }
 
     // Dry pass-through at 0 latency (normal processing also
     // reports 0 latency, so bypassing does not shift timing).
@@ -1204,6 +1551,18 @@ void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
         {
             buffer.copyFrom(ch, 0, buffer, 0, 0, numSamples);
         }
+    }
+    // v1.6.2 (F10): mono output folds the stereo dry to
+    // 0.5 * (L + R). This reads channel 1, so it must run before
+    // the clear loop below zeroes the non-output channels. The
+    // tail fade in processBypassFade adds its wet at half weight
+    // per channel, so the sum stays the same fold.
+    if (numOutputChannels < 2 && numInputChannels >= 2)
+    {
+        float* out0 = buffer.getWritePointer(0);
+        const float* in1 = buffer.getReadPointer(1);
+        for (int i = 0; i < numSamples; ++i)
+            out0[i] = 0.5f * (out0[i] + in1[i]);
     }
     for (int ch = numOutputChannels; ch < buffer.getNumChannels(); ++ch)
         buffer.clear(ch, 0, numSamples);
@@ -1249,15 +1608,23 @@ void SDVerbAudioProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer
 
 // Audit fix (P1): bypass tail fade-out, see the header. The fade
 // gain ramps linearly from 1.0 to 0.0 over bypassFadeTotal samples;
-// the wet tail is scaled by Mix, so the tail level matches what was
-// heard just before bypass. Returns the number of faded samples.
+// the wet tail is scaled by Mix under the same mix law as the live
+// mix (v1.6.2 S-C2: Equal Power uses sin(m * pi/2) for the wet, so
+// at 50% the tail is 0.7071, not 0.5), so the tail level matches
+// what was heard just before bypass. The dry passes through at
+// full level during bypass (it is the bypassed signal itself), so
+// only the wet gain follows the law. Returns the number of faded
+// samples.
 int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, int numSamples)
 {
     const int fadeSamples = std::min(bypassFadeRemaining, numSamples);
     if (fadeSamples <= 0)
         return 0;
 
-    const int algoIdx = (algoParam != nullptr) ? static_cast<int>(algoParam->load()) : 0;
+    // v1.6.2 (F4): the fade plays the algorithm actually running
+    // in the core, not the parameter (a topology switch may still
+    // be fading out when bypass engages).
+    const int algoIdx = currentAlgoIdx;
     const bool isConv = (algoIdx == static_cast<int>(sdverb::FdnReverb::Algorithm::Conv));
 
     // Block-constant parameters, read raw: no smoothers run while
@@ -1268,7 +1635,8 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
     const double bpm = lastBpmAtomic.load(std::memory_order_relaxed);
     const bool decaySyncOn = (decaySyncParam != nullptr) && (decaySyncParam->load() >= 0.5f);
     const float decaySec = decaySyncOn
-        ? sdverb::decaySyncSeconds(bpm)
+        ? sdverb::decaySyncSeconds(bpm, (decayRateParam != nullptr)
+                                        ? juce::jlimit(0, 5, static_cast<int>(decayRateParam->load())) : 4)
         : ((decayParam != nullptr) ? decayParam->load() : 0.8f);
     const float dampingPct = (dampingParam != nullptr) ? dampingParam->load() : 40.0f;
     const bool lofi = (lofiEnabledParam != nullptr) && (lofiEnabledParam->load() >= 0.5f);
@@ -1288,11 +1656,20 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
     const float decayLowMult = (decayLowParam != nullptr) ? decayLowParam->load() : 1.0f;
     const float decayMidMult = (decayMidParam != nullptr) ? decayMidParam->load() : 1.0f;
     const float decayHighMult = (decayHighParam != nullptr) ? decayHighParam->load() : 1.0f;
+    // v1.6.2 (F12): Lo-Fi quantization steps for the fading tail
+    const float lofiStepsFade = (lofiStepsParam != nullptr) ? lofiStepsParam->load() : 384.0f;
     const float wetHpfHz = (wetHpfParam != nullptr) ? wetHpfParam->load() : 20.0f;
     const float wetLpfHz = (wetLpfParam != nullptr) ? wetLpfParam->load() : 20000.0f;
     const float wetMidDb = (wetMidParam != nullptr) ? wetMidParam->load() : 0.0f;
     const float wetMidFreqHz = (wetMidFreqParam != nullptr) ? wetMidFreqParam->load() : 500.0f;
     const float mixLevel = std::clamp(((mixParam != nullptr) ? mixParam->load() : 30.0f) * 0.01f, 0.0f, 1.0f);
+    // v1.6.2 (S-C2): the fading tail follows the mix law. Linear
+    // keeps the old mixLevel; Equal Power scales the wet by
+    // sin(m * pi/2), the same wet gain processPostCore uses.
+    const bool mixEqualPower = (mixLawParam != nullptr) && (mixLawParam->load() >= 0.5f);
+    const float wetMixGain = mixEqualPower
+        ? std::sin(mixLevel * (juce::MathConstants<float>::pi * 0.5f))
+        : mixLevel;
     const float inHpfHz = (inHpfParam != nullptr) ? inHpfParam->load() : 120.0f;
     const float inLpfHz = (inLpfParam != nullptr) ? inLpfParam->load() : 12000.0f;
     // The input filters keep the coefficients from the last
@@ -1307,7 +1684,24 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
         : ((predelayParam != nullptr) ? predelayParam->load() : 10.0f);
 
     float* outL = buffer.getWritePointer(0);
-    float* outR = buffer.getWritePointer(1);
+    // v1.6.2 (F10): mono output runs the fade in stereo (right
+    // into the scratch buffer, cleared first because the loops
+    // below add into it) and folds it after, at half weight per
+    // channel so the sum is 0.5 * (L + R). The scratch is sized in
+    // prepareToPlay to hold the block, but a host that hands over
+    // a larger block than prepareToPlay promised would overflow
+    // it, so the size is checked below (S-B7) and the wet
+    // addition is skipped when the scratch is too short.
+    // v1.6.2 (S-B7): the same size check as processBlock: if the
+    // scratch cannot hold the fade, the wet addition is skipped
+    // (the dry signal stays) instead of writing past the end of
+    // the scratch buffer.
+    const bool monoOut = (getTotalNumOutputChannels() < 2);
+    const bool monoScratchOk = !monoOut || monoScratchBuffer.getNumSamples() >= fadeSamples;
+    float* outR = monoOut ? monoScratchBuffer.getWritePointer(0) : buffer.getWritePointer(1);
+    const float wetScale = monoOut ? 0.5f : 1.0f;
+    if (monoOut && monoScratchOk)
+        monoScratchBuffer.clear(0, fadeSamples);
 
     // Wet EQ params are block-constant during bypass fade; hoist
     // coefficient updates outside both per-sample loops.
@@ -1323,11 +1717,16 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
             float wetL = 0.0f, wetR = 0.0f;
             reverbEngine.processSample(0.0f, 0.0f, predelayMs, sizePct, coreDecay, dampingPct,
                                        lofi, wetL, wetR, modDepthPct, shimAmountPct, shimRatio,
-                                       modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult);
+                                       modRateHz, diffusionPct, decayLowMult, decayMidMult, decayHighMult, lofiStepsFade);
             if (wetEqActive)
                 wetEq.processSample(wetL, wetR, wetL, wetR);
-            outL[i] += wetL * fadeGain * mixLevel;
-            outR[i] += wetR * fadeGain * mixLevel;
+            // v1.6.2 (S-B7): no wet is added when the mono scratch
+            // is too short (the dry signal stays).
+            if (monoScratchOk)
+            {
+                outL[i] += wetL * fadeGain * wetMixGain * wetScale;
+                outR[i] += wetR * fadeGain * wetMixGain * wetScale;
+            }
         }
     }
     else if (convInBuffer.getNumSamples() >= convBufferSize
@@ -1362,19 +1761,35 @@ int SDVerbAudioProcessor::processBypassFade(juce::AudioBuffer<float>& buffer, in
                     / static_cast<float>(bypassFadeTotal);
                 float wetL = convOutBuffer.getSample(0, i);
                 float wetR = convOutBuffer.getSample(1, i);
-                convWetPost.processSample(wetL, wetR, dampAlpha, lofi, wetL, wetR);
+                convWetPost.processSample(wetL, wetR, dampAlpha, lofi, wetL, wetR, lofiStepsFade);
                 if (wetEqActive)
                     wetEq.processSample(wetL, wetR, wetL, wetR);
-                outL[idx] += wetL * fadeGain * mixLevel;
-                outR[idx] += wetR * fadeGain * mixLevel;
+                // v1.6.2 (S-B7): no wet is added when the mono
+                // scratch is too short (the dry signal stays).
+                if (monoScratchOk)
+                {
+                    outL[idx] += wetL * fadeGain * wetMixGain * wetScale;
+                    outR[idx] += wetR * fadeGain * wetMixGain * wetScale;
+                }
             }
             done += chunk;
         }
     }
     // If the CONV buffers were never sized (prepareToPlay never
     // ran), there is no tail to fade: the samples stay dry.
+    // v1.6.2 (F10): mono output folds the faded stereo tail into
+    // the (already folded) dry: 0.5 * (L + R) overall.
+    // v1.6.2 (S-B7): no fold when the scratch was too short, since
+    // no wet was added to it.
+    if (monoOut && monoScratchOk)
+        for (int i = 0; i < fadeSamples; ++i)
+            outL[i] += outR[i];
 
     bypassFadeRemaining -= fadeSamples;
+    // v1.6.2 (F2): keep the shimmer readouts in step with the core
+    // while the tail fades.
+    shimSkippedAtomic.store(reverbEngine.isShimmerSkipped(), std::memory_order_relaxed);
+    effectiveShimGainAtomic.store(reverbEngine.getEffectiveShimGain(), std::memory_order_relaxed);
     return fadeSamples;
 }
 
@@ -1387,7 +1802,9 @@ double SDVerbAudioProcessor::getTailLengthSeconds() const
     if (decaySyncParam != nullptr && decaySyncParam->load() >= 0.5f)
     {
         const double bpm = lastBpmAtomic.load(std::memory_order_relaxed);
-        decay = sdverb::decaySyncSeconds(bpm);
+        const int rateIdx = (decayRateParam != nullptr)
+            ? juce::jlimit(0, 5, static_cast<int>(decayRateParam->load())) : 4;
+        decay = sdverb::decaySyncSeconds(bpm, rateIdx);
     }
     float pre = (predelayParam != nullptr) ? predelayParam->load() * 0.001f : 0.01f;
     if (pdlySyncParam != nullptr && pdlySyncParam->load() >= 0.5f && pdlyRateParam != nullptr)
@@ -1424,72 +1841,77 @@ int SDVerbAudioProcessor::getCurrentProgram()
     return juce::jlimit(0, kNumFactoryPresets - 1, currentProgramAtomic.load(std::memory_order_relaxed));
 }
 
+void SDVerbAudioProcessor::setParamValueNotifying(const juce::String& id, float plainValue)
+{
+    if (auto* param = apvts.getParameter(id))
+    {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost(param->convertTo0to1(plainValue));
+        param->endChangeGesture();
+    }
+}
+
 void SDVerbAudioProcessor::applyProgramInternal(int index, bool preserveMix)
 {
     const int idx = juce::jlimit(0, kNumFactoryPresets - 1, index);
     currentProgramAtomic.store(idx, std::memory_order_relaxed);
     const auto& p = kFactoryPresets[idx];
 
-    auto setParamValue = [this](const char* id, float plainValue)
-    {
-        if (auto* param = apvts.getParameter(id))
-        {
-            param->beginChangeGesture();
-            param->setValueNotifyingHost(param->convertTo0to1(plainValue));
-            param->endChangeGesture();
-        }
-    };
-
-    setParamValue("algo",         static_cast<float>(p.algo));
-    setParamValue("size",         p.size);
-    setParamValue("decay",        p.decay);
-    setParamValue("pdly_sync",    p.pdlySync ? 1.0f : 0.0f);
-    setParamValue("predelay",     p.predelay);
-    setParamValue("pdly_rate",    static_cast<float>(p.pdlyRate));
-    setParamValue("damping",      p.damping);
-    setParamValue("in_hpf",       p.inHpf);
-    setParamValue("in_lpf",       p.inLpf);
-    setParamValue("gate_enabled", p.gateEnabled ? 1.0f : 0.0f);
-    setParamValue("gate_thresh",  p.gateThresh);
-    setParamValue("gate_sync",    p.gateSync ? 1.0f : 0.0f);
-    setParamValue("gate_hold",    p.gateHold);
-    setParamValue("gate_rate",    static_cast<float>(p.gateRate));
-    setParamValue("gate_rel",     p.gateRel);
-    setParamValue("duck_amount",  p.duckAmount);
-    setParamValue("lofi_enabled", p.lofiEnabled ? 1.0f : 0.0f);
-    setParamValue("width",        p.width);
+    setParamValueNotifying("algo",         static_cast<float>(p.algo));
+    setParamValueNotifying("size",         p.size);
+    setParamValueNotifying("decay",        p.decay);
+    setParamValueNotifying("pdly_sync",    p.pdlySync ? 1.0f : 0.0f);
+    setParamValueNotifying("predelay",     p.predelay);
+    setParamValueNotifying("pdly_rate",    static_cast<float>(p.pdlyRate));
+    setParamValueNotifying("damping",      p.damping);
+    setParamValueNotifying("in_hpf",       p.inHpf);
+    setParamValueNotifying("in_lpf",       p.inLpf);
+    setParamValueNotifying("gate_enabled", p.gateEnabled ? 1.0f : 0.0f);
+    setParamValueNotifying("gate_thresh",  p.gateThresh);
+    setParamValueNotifying("gate_sync",    p.gateSync ? 1.0f : 0.0f);
+    setParamValueNotifying("gate_hold",    p.gateHold);
+    setParamValueNotifying("gate_rate",    static_cast<float>(p.gateRate));
+    setParamValueNotifying("gate_rel",     p.gateRel);
+    setParamValueNotifying("duck_amount",  p.duckAmount);
+    setParamValueNotifying("lofi_enabled", p.lofiEnabled ? 1.0f : 0.0f);
+    setParamValueNotifying("width",        p.width);
     if (!preserveMix)
-        setParamValue("mix",      p.mix);
-    setParamValue("mod_depth",    p.modDepth);
-    setParamValue("shim_amount",  p.shimAmount);
-    setParamValue("shim_interval", static_cast<float>(p.shimInterval));
-    setParamValue("ir_select",    static_cast<float>(p.irSelect));
-    setParamValue("ir_reverse",   p.irReverse ? 1.0f : 0.0f);
-    setParamValue("bpm_manual",   p.bpmManual);
-    setParamValue("bpm_host",     p.bpmHost ? 1.0f : 0.0f);
-    setParamValue("decay_sync",   p.decaySync ? 1.0f : 0.0f);
-    setParamValue("wet_hpf",      p.wetHpf);
-    setParamValue("wet_lpf",      p.wetLpf);
-    setParamValue("wet_mid",      p.wetMid);
-    setParamValue("wet_mid_freq", p.wetMidFreq);
-    setParamValue("er_amount",    p.erAmount);
-    setParamValue("freeze",       p.freeze ? 1.0f : 0.0f);
-    setParamValue("duck_mode",    static_cast<float>(p.duckMode));
-    setParamValue("lr_delay",     p.lrDelay);
-    setParamValue("duck_thresh",  p.duckThresh);
-    setParamValue("duck_ratio",   p.duckRatio);
-    setParamValue("duck_release", p.duckRelease);
-    setParamValue("out_gain",     p.outGain);
-    setParamValue("out_limit",    p.outLimit ? 1.0f : 0.0f);
-    setParamValue("er_balance",   p.erBalance);
-    setParamValue("er_size",      p.erSize);
-    setParamValue("decay_low",    p.decayLow);
-    setParamValue("decay_mid",    p.decayMid);
-    setParamValue("decay_high",   p.decayHigh);
-    setParamValue("mod_rate",     p.modRate);
-    setParamValue("diffusion",    p.diffusion);
-    setParamValue("tail_mode",    static_cast<float>(p.tailMode));
-    setParamValue("trig_source",  static_cast<float>(p.trigSource));
+        setParamValueNotifying("mix",      p.mix);
+    setParamValueNotifying("mod_depth",    p.modDepth);
+    setParamValueNotifying("shim_amount",  p.shimAmount);
+    setParamValueNotifying("shim_interval", static_cast<float>(p.shimInterval));
+    setParamValueNotifying("ir_select",    static_cast<float>(p.irSelect));
+    setParamValueNotifying("ir_reverse",   p.irReverse ? 1.0f : 0.0f);
+    setParamValueNotifying("bpm_manual",   p.bpmManual);
+    setParamValueNotifying("bpm_host",     p.bpmHost ? 1.0f : 0.0f);
+    setParamValueNotifying("decay_sync",   p.decaySync ? 1.0f : 0.0f);
+    setParamValueNotifying("wet_hpf",      p.wetHpf);
+    setParamValueNotifying("wet_lpf",      p.wetLpf);
+    setParamValueNotifying("wet_mid",      p.wetMid);
+    setParamValueNotifying("wet_mid_freq", p.wetMidFreq);
+    setParamValueNotifying("er_amount",    p.erAmount);
+    setParamValueNotifying("freeze",       p.freeze ? 1.0f : 0.0f);
+    setParamValueNotifying("duck_mode",    static_cast<float>(p.duckMode));
+    setParamValueNotifying("lr_delay",     p.lrDelay);
+    setParamValueNotifying("duck_thresh",  p.duckThresh);
+    setParamValueNotifying("duck_ratio",   p.duckRatio);
+    setParamValueNotifying("duck_release", p.duckRelease);
+    setParamValueNotifying("out_gain",     p.outGain);
+    setParamValueNotifying("out_limit",    p.outLimit ? 1.0f : 0.0f);
+    setParamValueNotifying("er_balance",   p.erBalance);
+    setParamValueNotifying("er_size",      p.erSize);
+    setParamValueNotifying("decay_low",    p.decayLow);
+    setParamValueNotifying("decay_mid",    p.decayMid);
+    setParamValueNotifying("decay_high",   p.decayHigh);
+    setParamValueNotifying("mod_rate",     p.modRate);
+    setParamValueNotifying("diffusion",    p.diffusion);
+    setParamValueNotifying("tail_mode",    static_cast<float>(p.tailMode));
+    setParamValueNotifying("trig_source",  static_cast<float>(p.trigSource));
+    setParamValueNotifying("nonlin_hold_ms", p.nonlinHoldMs);
+    setParamValueNotifying("er_source",    static_cast<float>(p.erSource));
+    setParamValueNotifying("lofi_steps",   p.lofiSteps);
+    setParamValueNotifying("decay_rate",   static_cast<float>(p.decayRate));
+    setParamValueNotifying("mix_law",      static_cast<float>(p.mixLaw));
 }
 
 void SDVerbAudioProcessor::setCurrentProgram(int index)
@@ -1535,18 +1957,71 @@ void SDVerbAudioProcessor::recallAbSlot(int slot)
     }
     const bool lockMix = getMixLock();
     const float lockedMix = lockMix ? mixParam->load() : 0.0f;
-    // Pass a copy so subsequent edits to apvts.state never mutate the
-    // stored snapshot in place (ValueTree assignment shares reference).
-    apvts.replaceState(snapshot);
-    if (lockMix)
+    // v1.6.2 (F11): write each stored value through the preset path
+    // (setParamValueNotifying: beginChangeGesture /
+    // setValueNotifyingHost / endChangeGesture) instead of
+    // replaceState's silent bulk swap, so the host is notified and
+    // undo / the editor stay in step. Writing the values one by one
+    // cannot double-apply: each write sets the value it is given,
+    // and no bulk restore runs alongside it. Values are clipped to
+    // their ranges (the same sanitising the state restore applies),
+    // so a stale snapshot can never push a parameter out of range;
+    // unknown ids are skipped.
+    // v1.6.2 (S-B4): only parameters whose value actually differs
+    // are notified (the memo's "only the parameters that changed"):
+    // an unchanged value is skipped, so a recall of a slot that
+    // already matches the current state notifies nothing. The Mix
+    // Lock write-back below is kept unconditional.
+    const juce::Identifier paramTag("PARAM");
+    const juce::Identifier idAttr("id");
+    const juce::Identifier valueAttr("value");
+    for (int i = 0; i < snapshot.getNumChildren(); ++i)
     {
-        if (auto* param = apvts.getParameter("mix"))
+        auto child = snapshot.getChild(i);
+        if (!child.hasType(paramTag))
+            continue;
+        const juce::String paramId = child.getProperty(idAttr).toString();
+        if (paramId.isEmpty())
+            continue;
+        auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(apvts.getParameter(paramId));
+        if (ranged == nullptr)
+            continue;
+        const juce::var rawVal = child.getProperty(valueAttr);
+        double parsed = 0.0;
+        bool valid = false;
+        if (rawVal.isString())
         {
-            param->beginChangeGesture();
-            param->setValueNotifyingHost(param->convertTo0to1(lockedMix));
-            param->endChangeGesture();
+            if (auto v = sdverb::tryParseDouble(rawVal.toString().toStdString()))
+            {
+                parsed = *v;
+                valid = true;
+            }
         }
+        else if (rawVal.isDouble() || rawVal.isInt() || rawVal.isInt64() || rawVal.isBool())
+        {
+            const double v = static_cast<double>(rawVal);
+            if (std::isfinite(v))
+            {
+                parsed = v;
+                valid = true;
+            }
+        }
+        if (!valid)
+            continue;
+        const float plain = ranged->getNormalisableRange().getRange().clipValue(static_cast<float>(parsed));
+        // Compare in normalised form: the stored value is the plain
+        // value, so an equal plain value converts to the same
+        // normalised value the parameter already holds. The
+        // comparison uses a 1e-6 tolerance instead of exact
+        // equality: with a skewed range the plain -> normalised
+        // round trip can be off by 1 ulp, which would otherwise
+        // send a notification for a value that did not change.
+        if (std::abs(ranged->convertTo0to1(plain) - ranged->getValue()) <= 1e-6f)
+            continue;
+        setParamValueNotifying(paramId, plain);
     }
+    if (lockMix)
+        setParamValueNotifying("mix", lockedMix);
     abActiveSlot.store(s, std::memory_order_relaxed);
 }
 
@@ -1795,6 +2270,27 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
                 param->setValue(param->getDefaultValue());
         }
 
+        // v1.6.2 (S-C3): same rule for the five new parameters.
+        // A state saved by v1.6.1 (49 parameters) has no entry for
+        // them, so they fall back to their defaults (Nonlin Hold
+        // 320 ms, ER Source Dry, Lo-Fi Steps 384, Decay Rate
+        // 10 Beats, Mix Law Linear) instead of keeping whatever
+        // value this instance held: JUCE's replaceState leaves a
+        // parameter absent from the state untouched, so without
+        // this loop a stale value would survive the load. Existing
+        // projects sound the same.
+        static const char* kV162ParamIds[] = {
+            "nonlin_hold_ms", "er_source", "lofi_steps",
+            "decay_rate", "mix_law"
+        };
+        for (const char* id : kV162ParamIds)
+        {
+            if (xmlState->getChildByAttribute("id", juce::String(id)) != nullptr)
+                continue;
+            if (auto* param = apvts.getParameter(id))
+                param->setValue(param->getDefaultValue());
+        }
+
         // Audit fix (P1): same rule for the new parameters. A state
         // saved before them has no entry, so the trigger stays
         // Internal and the Wet Mid frequency stays at 500 Hz (the
@@ -1883,6 +2379,27 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
 void SDVerbAudioProcessor::timerCallback()
 {
     rebuildConvolutionIr(false);
+    // v1.6.2 (F5): CONV has no Freeze; turn it back to 0 as a host
+    // parameter while the mode is CONV (never from the audio thread).
+    applyConvFreezeRule();
+}
+
+// v1.6.2 (F5): while the mode is CONV, the freeze parameter is
+// returned to 0 with host notification. The CONV path ignores
+// Freeze (the IR tail cannot be held by the core), so leaving the
+// parameter on would let automation write ON with no audible
+// effect; zeroing it keeps the button, the automation lane and the
+// parameter in agreement. DENSE / METAL / PLATE / MOD / SHIMMER /
+// SPRING / CHAMBER / ROOM are untouched.
+void SDVerbAudioProcessor::applyConvFreezeRule()
+{
+    if (algoParam == nullptr || freezeParam == nullptr)
+        return;
+    if (static_cast<int>(algoParam->load()) != static_cast<int>(sdverb::FdnReverb::Algorithm::Conv))
+        return;
+    if (freezeParam->load() < 0.5f)
+        return;
+    setParamValueNotifying("freeze", 0.0f);
 }
 
 void SDVerbAudioProcessor::refreshConvolutionIr()
@@ -1896,8 +2413,10 @@ void SDVerbAudioProcessor::rebuildConvolutionIr(bool force)
     const bool irReverse = irReverseParam->load() >= 0.5f;
     const float sizePct = sizeParam->load();
     const bool decaySyncOn = (decaySyncParam != nullptr) && (decaySyncParam->load() >= 0.5f);
+    const int decayRateIdx = (decayRateParam != nullptr)
+        ? juce::jlimit(0, 5, static_cast<int>(decayRateParam->load())) : 4;
     const float decaySec = decaySyncOn
-        ? sdverb::decaySyncSeconds(lastBpmAtomic.load(std::memory_order_relaxed))
+        ? sdverb::decaySyncSeconds(lastBpmAtomic.load(std::memory_order_relaxed), decayRateIdx)
         : decayParam->load();
     const double sr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
 

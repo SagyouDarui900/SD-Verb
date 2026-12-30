@@ -169,6 +169,9 @@ private:
     // v1.5.0 Diffusion (FDN cores only: DENSE / PLATE / MOD /
     // SHIMMER / CHAMBER / ROOM; packed into row 3 or 4)
     LabeledKnob diffusionKnob;
+    // v1.6.2 (S-2): Nonlin Hold (column 1, Diffusion row right
+    // half; FDN cores only, shown only when tail mode is NONLIN)
+    LabeledKnob nonlinHoldKnob;
     juce::Label irSelectLabel;
     juce::ComboBox irSelectBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> irSelectAttachment;
@@ -183,7 +186,7 @@ private:
     LabeledKnob gateThreshKnob, gateHoldKnob, gateRateKnob, gateRelKnob, duckingKnob;
     // v1.4.0 ducking parameters (row 3, three across)
     LabeledKnob duckThreshKnob, duckRatioKnob, duckReleaseKnob;
-    // v1.5.0 Tail Mode (row 4, combo: NORMAL / REVERSE / NONLIN)
+    // v1.5.0 Tail Mode (row 4, combo: NORMAL / SWELL / NONLIN)
     // Audit fix (P1): the row is shared with the trigger source
     // combo (Internal = dry input, External = sidechain bus 3/4).
     juce::ComboBox tailModeBox;
@@ -202,10 +205,18 @@ private:
 
     // v1.3.0 bottom strip: WET & SYNC
     juce::TextButton freezeButton    { "FREEZE: OFF" };
-    juce::TextButton decaySyncButton { "DECAY: SYNC OFF" };
+    // v1.6.2 (S-C1a): "D-SYNC: OFF" so it is not confused with the
+    // Gate Hold sync button ("SYNC: OFF") shown at the same time.
+    // Shortened from "DECAY: SYNC OFF" (v1.6.2 S-C1) so the Decay
+    // Rate combo fits beside it in the button row.
+    juce::TextButton decaySyncButton { "D-SYNC: OFF" };
     juce::TextButton bpmHostButton   { "BPM: HOST" };
     juce::ComboBox duckModeBox;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> duckModeAttachment;
+    // v1.6.2 (S-C1): Decay Rate combo, in the button row next to the
+    // Decay Sync button (the rate the sync follows).
+    juce::ComboBox decayRateBox;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> decayRateAttachment;
     LabeledKnob bpmManualKnob, wetHpfKnob, wetLpfKnob, wetMidKnob, wetMidFreqKnob, erAmountKnob, lrDelayKnob;
     // v1.4.0: ER size (bottom strip) and output limiter toggle (button row)
     LabeledKnob erSizeKnob;
@@ -263,6 +274,13 @@ private:
     // updateSidebarReadouts / paint). The path is the missing file.
     bool lastUserIrMissing = false;
     juce::String lastMissingIrPath;
+    // v1.6.2 (F2): the SHIMMER knob label reads "SHIMMER OFF" while
+    // the stability cap has squeezed the effective gain below
+    // audibility (see updateSidebarReadouts).
+    bool lastShimSkipped = false;
+    // v1.6.2 (F5): the trigger combo reads "TRIG: EXT (INT)" while
+    // External falls back to the dry input (no sidechain connected).
+    bool lastExtTrigFallback = false;
 
     // Set from parameterChanged() (possibly the audio thread during
     // automation playback), consumed by timerCallback(). Atomic flag

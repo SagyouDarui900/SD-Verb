@@ -188,8 +188,12 @@ void testGateDuckerFastPath()
     // The envelope is still tracked while bypassed: enabling Duck 100
     // on the same loud input must pull the gain down promptly, exactly
     // as it did before the fast path existed.
+    // v1.6.2 (F6): ratio is explicit now: under the true-dB law ratio
+    // 1.0 means no ducking at all, so the old default would leave the
+    // gain at 1.0. Ratio 4.0 on 0.5 (-6 dB, 30 dB over the -36 dB
+    // threshold) targets about 0.075, well under 0.3.
     for (int i = 0; i < static_cast<int>(0.3 * kSampleRate); ++i)
-        r = gd.processSample(0.5f, 0.5f, false, -24.0f, 0, 30.0f, 100.0f);
+        r = gd.processSample(0.5f, 0.5f, false, -24.0f, 0, 30.0f, 100.0f, -36.0f, 4.0f);
     CHECK(r.duckGain < 0.3f);
 
     // Gate off after being shut still returns smoothly (no click)

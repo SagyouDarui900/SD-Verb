@@ -156,7 +156,8 @@ void testSidechainTrigger()
         checkNear(getPlain(proc, "trig_source"), 0.0f, 0.5f, "trig_source defaults to Internal");
     }
 
-    // Layout negotiation: stereo sidechain is accepted, mono is not.
+    // Layout negotiation: stereo and mono sidechains are accepted
+    // (v1.6.2, F10: a mono sidechain feeds the detector as L = R).
     juce::AudioProcessor::BusesLayout stereoSide;
     stereoSide.inputBuses.add(juce::AudioChannelSet::stereo());
     stereoSide.inputBuses.add(juce::AudioChannelSet::stereo());
@@ -166,7 +167,7 @@ void testSidechainTrigger()
     {
         SDVerbAudioProcessor proc;
         CHECK(proc.isBusesLayoutSupported(stereoSide));
-        CHECK(!proc.isBusesLayoutSupported(monoSide));
+        CHECK(proc.isBusesLayoutSupported(monoSide));
         CHECK(proc.setBusesLayout(stereoSide));
         CHECK(proc.getTotalNumInputChannels() == 4);
     }
@@ -181,7 +182,7 @@ void testSidechainTrigger()
         setParam(proc, "gate_enabled", 0.0f);
         setParam(proc, "duck_amount", 100.0f);
         setParam(proc, "duck_thresh", -36.0f);
-        setParam(proc, "duck_ratio", 1.0f);
+        setParam(proc, "duck_ratio", 4.0f); // v1.6.2 (F6): ratio 1.0 is no reduction now
         setParam(proc, "decay", 2.0f);
         setParam(proc, "size", 50.0f);
         setParam(proc, "damping", 0.0f);
@@ -237,7 +238,7 @@ void testSidechainTrigger()
         setParam(proc, "gate_enabled", 0.0f);
         setParam(proc, "duck_amount", 100.0f);
         setParam(proc, "duck_thresh", -36.0f);
-        setParam(proc, "duck_ratio", 1.0f);
+        setParam(proc, "duck_ratio", 4.0f); // v1.6.2 (F6): ratio 1.0 is no reduction now
         setParam(proc, "decay", 2.0f);
         setParam(proc, "size", 50.0f);
         setParam(proc, "damping", 0.0f);

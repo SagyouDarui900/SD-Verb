@@ -7,7 +7,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **Format**: VST3 (64-bit)
 - **Supported OS**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.6.1
+- **Version**: 1.6.2
 - **License**: MIT License (plugin source code). The VST3 binary built with JUCE 8 is distributed under the AGPLv3 terms (see "License")
 
 ## Features
@@ -24,24 +24,25 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
   - `ROOM`: 8-channel FDN with short delay lengths for small spaces.
 - **Band Decay, Diffusion, Tail Mode, Early Reflections**
   - In the FDN algorithms (`DENSE`, `PLATE`, `MOD`, `SHIMMER`, `CHAMBER`, `ROOM`), the Decay multiplier for each band (low: `200 Hz` and below, mid, high: `2 kHz` and above) can be set to `0.25-4.0x`, and the matrix diffusion (`Diffusion: 0-100 %`) can be set.
-  - Tail Mode (`NORMAL`, `REVERSE`, `NONLIN`) shapes the envelope with no lookahead and 0 samples of latency.
+  - Tail Mode (`NORMAL`, `SWELL`, `NONLIN`) shapes the envelope with no lookahead and 0 samples of latency.
   - `Early Reflections` (4 taps `5 / 11 / 19 / 29 ms`, with `ER Balance` and `ER Size` adjustment) and `L/R Delay` (delays only the right Wet channel by `0-40 ms`) are included.
 - **Input / Wet EQ and tempo sync**
   - 2nd-order Butterworth HPF / LPF on the input, and HPF / LPF plus a peaking EQ (`-24 to +6 dB`, frequency `100-5000 Hz`, default `500 Hz`) on the Wet path.
-  - `Pre-Delay` (sync up to `2000 ms`), `Gate Hold`, and `Decay` (`60 / BPM x 10 s`, capped at `10.0 s`) can sync to the DAW tempo or `Manual BPM` (`20-300 BPM`).
+  - `Pre-Delay` (sync up to `2000 ms`), `Gate Hold`, and `Decay` (`60 / BPM x note value`, capped at `10.0 s`) can sync to the DAW tempo or `Manual BPM` (`20-300 BPM`). The `Decay` note value is one of `1/4`, `1/2`, `1 Bar`, `2 Bars`, `10 Beats`, `4 Bars`. The default `10 Beats` is the same number of seconds as the old `60 / BPM x 10 s` rule.
 - **Shared sidechain gate, ducking, Freeze**
-  - Gate (`-3.0 dB` hysteresis, 3 states `OPEN / HOLD / SHUT`) and ducker (`Threshold`, `Ratio`, `Release`, `Single / 2-Stage` mode).
-  - The detection signal is the dry input by default; setting `Trigger Source` to `External` takes it from the external sidechain input (VST3 channels 3/4). With no sidechain connected, `External` falls back to the dry input.
-  - `Freeze` stops new input to the core and holds the reverb already in the core at a `Decay` of 30 s (not applied to `CONV`).
+  - Gate (`-3.0 dB` hysteresis, 3 states `OPEN / HOLD / SHUT`) and ducker (`Threshold`, `Ratio` as a true dB ratio, `Release`, `Single / 2-Stage` mode). `Ratio 1.0` is no reduction, and `2-Stage` is a two-stage release (closes fast, returns 4x slower). There is no widening while ducking.
+  - The detection signal is the dry input by default; setting `Trigger Source` to `External` takes it from the external sidechain input (VST3 channels 3/4). A mono sidechain is detected as L = R. With no sidechain connected, `External` falls back to the dry input, and the trigger display reads `TRIG: EXT (INT)` while falling back.
+  - `Freeze` stops new input to the core and holds the reverb already in the core at a `Decay` of 30 s. In `CONV`, `Freeze` is returned to 0 as a host parameter (the IR tail cannot be held by the core).
 - **Real-time processing and output protection**
-  - Zero latency (0 samples PDC), no dynamic memory allocation on the audio thread, `5.0 ms` parameter smoothing, and an output limiter (ceiling `-0.2 dBFS`).
+  - Zero latency (0 samples PDC), no dynamic memory allocation on the audio thread, `5.0 ms` parameter smoothing, and an output limiter (ceiling `-0.2 dBFS`). The limiter detects sample peaks, not true peaks. No lookahead is used, so the latency stays at 0 samples.
+  - Mono output folds the stereo mix to `0.5 * (L + R)`.
   - On host bypass, the reverb tail fades out over about `100 ms` before the internal state is reset. Un-bypassing mid-fade resumes the remaining tail. Bypassing also clears the envelope scope display.
   - Fixed-aspect-ratio resize (base `720 x 560 px`, minimum `540 x 420 px`, maximum `1440 x 1120 px`) and a 160-point (`1.28 s`) envelope scope.
 - **Display and fonts**
   - The color scheme is a fixed Light / Orange palette with no theme switching.
   - The embedded fonts are Audiowide (display) and Share Tech Mono (numeric).
 - **A/B comparison slots and Mix Lock**
-  - Two A/B slots store the full current parameter state and switch between them for comparison. A/B switching does not send automation notifications to the host.
+  - Two A/B slots store the full current parameter state and switch between them for comparison. Recalling a slot notifies the host only for parameters that changed, through the same path as preset apply (at most 54 for slots saved in v1.6.2; fewer for slots saved by earlier versions, which hold fewer parameters). Recalling A/B during automation playback is overwritten by the next automation point.
   - The A/B slot contents and the active slot are included in the project save and restored on load. Older saves without A/B data load with empty slots.
   - Mix Lock keeps only the Mix value when switching presets.
 
@@ -69,19 +70,19 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 | Double-click | Reset the knob to its default value |
 | `Alt` + click / `Shift` + double-click / click the value field | Direct numeric input from the keyboard (accepts notations such as `12k` and `1/16T`) |
 | Right-click (knob) | Show the DAW host parameter menu |
-| `A` / `B` buttons | Switch A/B slots. Stores and recalls the state, and does not send automation notifications to the host when switching |
+| `A` / `B` buttons | Switch A/B slots. Stores and recalls the state, notifying the host for each parameter on recall |
 | `MIX LOCK` button | Keep the Mix value fixed when switching presets |
 | Drag the bottom-right corner of the window | Resize while keeping the aspect ratio (`720:560`) |
 
 ## Parameters
 
-All 49 parameters support DAW automation and project save.
+All 54 parameters support DAW automation and project save.
 
 | Parameter ID | Name | Range / Options | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection (flushes internal buffers on switch) |
+| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection. Switches inside the FDN family (`DENSE` / `PLATE` / `MOD` / `SHIMMER` / `CHAMBER` / `ROOM`) keep the tail and glide the delay lengths over a few ms. The glide also applies when `Size` / `Decay` are moved, not only on algorithm switches, so the read positions follow about 3 ms behind. Switches that change topology (FDN <-> Schroeder <-> `CONV`) fade the wet out with an about `8 ms` equal-power fade before switching; the dry signal is never muted |
 | `size` | Size | `10.0 - 100.0 %` | `35.0 %` | Room size scaling (in `CONV`, the IR length used, `10-100%`) |
-| `decay` | Decay | `0.05 - 10.00 s` | `0.80 s` | Reverb decay time (RT60) |
+| `decay` | Decay | `0.05 - 10.00 s` | `0.80 s` | Reverb decay time (RT60). In `CONV` it is applied to the IR as a `10^(-3t/Decay)` envelope, multiplied with the IR's own decay, so the shorter of the two sets the tail length |
 | `pdly_sync` | Pre-Delay Sync | `OFF` / `ON` | `OFF` | Switch pre-delay between milliseconds and tempo sync |
 | `predelay` | Pre-Delay | `0.0 - 100.0 ms` | `10.0 ms` | Pre-delay time when sync is off |
 | `pdly_rate` | Pre-Delay Rate | `1/64` - `1/4D` | `1/32` | Note value for pre-delay when sync is on (capped at `2000 ms`) |
@@ -97,28 +98,28 @@ All 49 parameters support DAW automation and project save.
 | `duck_amount` | Ducking | `0.0 - 100.0 %` | `0.0 %` | Wet attenuation while dry input is present |
 | `lofi_enabled` | Lo-Fi Feedback | `OFF` / `ON` | `OFF` | Sample-rate reduction and bit quantization in the feedback loop |
 | `width` | Width | `0.0 - 200.0 %` | `100.0 %` | Mid/Side stereo width of the wet signal |
-| `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/wet mix ratio |
+| `mix` | Mix | `0.0 - 100.0 %` | `30.0 %` | Dry/wet mix ratio (mix law is `mix_law`) |
 | `mod_depth` | Mod Depth | `0.0 - 100.0 %` | `0.0 %` | Modulation depth, `MOD` mode only |
-| `shim_amount` | Shimmer Amount | `0.0 - 100.0 %` | `0.0 %` | Pitch-shifted feedback amount, `SHIMMER` mode only |
+| `shim_amount` | Shimmer Amount | `0.0 - 100.0 %` | `0.0 %` | Pitch-shifted feedback amount, `SHIMMER` mode only (`100 %` is the most the current `Size` / `Decay` allows; the stability cap never lets the effective gain exceed it) |
 | `shim_interval` | Shimmer Interval | `+12` / `+7` / `+19` | `+12` | Pitch shift interval in semitones, `SHIMMER` mode only |
 | `ir_select` | Impulse Response | `Room`, `Plate`, `Hall`, `User File` | `Hall` | IR selection, `CONV` mode only |
 | `ir_reverse` | IR Reverse | `OFF` / `ON` | `OFF` | IR reverse, `CONV` mode only |
 | `bpm_manual` | Manual BPM | `20.0 - 300.0 BPM` | `120.0 BPM` | Tempo used when set manually or when the host BPM is unavailable |
 | `bpm_host` | Use Host BPM | `OFF` / `ON` | `ON` | Enable use of the DAW host BPM |
-| `decay_sync` | Decay Sync | `OFF` / `ON` | `OFF` | Decay tempo sync (`60 / BPM x 10 s`, capped at `10.0 s`) |
+| `decay_sync` | Decay Sync | `OFF` / `ON` | `OFF` | Decay tempo sync (`60 / BPM x note value`, capped at `10.0 s`; the note value is `decay_rate`) |
 | `wet_hpf` | Wet Low Cut | `20 - 1000 Hz` | `20 Hz` | Wet-only high-pass filter |
 | `wet_lpf` | Wet High Cut | `1000 - 20000 Hz` | `20000 Hz` | Wet-only low-pass filter |
 | `wet_mid` | Wet Mid | `-24.0 - +6.0 dB` | `0.0 dB` | Wet-only peaking EQ (frequency is `wet_mid_freq`) |
 | `wet_mid_freq` | Wet Mid Freq | `100 - 5000 Hz` | `500 Hz` | Wet Mid peaking EQ frequency (the old fixed `500 Hz` is the default) |
 | `er_amount` | Early Refl | `0.0 - 100.0 %` | `0.0 %` | Early reflections (4 taps) mix amount |
-| `freeze` | Freeze | `OFF` / `ON` | `OFF` | Hold the reverb tail in the core (not `CONV`) |
-| `duck_mode` | Duck Mode | `Single` / `2-Stage` | `Single` | Ducking stage selection |
+| `freeze` | Freeze | `OFF` / `ON` | `OFF` | Hold the reverb tail in the core. Returns to 0 in `CONV` (as a host parameter) |
+| `duck_mode` | Duck Mode | `Single` / `2-Stage` | `Single` | Ducking stage count. `2-Stage` is a two-stage release (closes fast, returns 4x slower). It does not widen the tail |
 | `lr_delay` | L/R Delay | `0.0 - 40.0 ms` | `0.0 ms` | Right-channel Wet signal delay time |
 | `duck_thresh` | Duck Thresh | `-60.0 - 0.0 dB` | `-36.0 dB` | Ducker threshold |
-| `duck_ratio` | Duck Ratio | `1.0 - 10.0` | `1.0` | Ducker ratio |
-| `duck_release` | Duck Release | `10.0 - 500.0 ms` | `80.0 ms` | Ducker release time |
+| `duck_ratio` | Duck Ratio | `1.0 - 10.0` | `1.0` | Ducker ratio (a true dB ratio: the excess over the threshold is reduced by `(1 - 1 / Ratio)`. `1.0` is no reduction) |
+| `duck_release` | Duck Release | `10.0 - 500.0 ms` | `80.0 ms` | Ducker release time (the second stage of `2-Stage` returns 4x slower) |
 | `out_gain` | Out Gain | `-24.0 - +12.0 dB` | `0.0 dB` | Output gain after Mix |
-| `out_limit` | Out Limiter | `OFF` / `ON` | `ON` | Soft limiter with a `-0.2 dBFS` ceiling |
+| `out_limit` | Out Limiter | `OFF` / `ON` | `ON` | Soft limiter with a `-0.2 dBFS` ceiling (sample-peak detection, not true peak; no lookahead, 0 samples latency) |
 | `er_balance` | ER Balance | `0.0 - 100.0 %` | `50.0 %` | Early / Late balance |
 | `er_size` | ER Size | `0.5 - 2.0` | `1.0` | Early reflection tap delay multiplier |
 | `decay_low` | Low Decay | `0.25 - 4.0` | `1.0` | Low-band (`200 Hz` and below) Decay multiplier (FDN only) |
@@ -126,8 +127,13 @@ All 49 parameters support DAW automation and project save.
 | `decay_high` | High Decay | `0.25 - 4.0` | `1.0` | High-band (`2 kHz` and above) Decay multiplier (FDN only) |
 | `mod_rate` | Mod Rate | `0.05 - 10.0 Hz` | `0.3 Hz` | LFO rate, `MOD` mode only |
 | `diffusion` | Diffusion | `0.0 - 100.0 %` | `100.0 %` | FDN matrix diffusion (FDN only) |
-| `tail_mode` | Tail Mode | `NORMAL`, `REVERSE`, `NONLIN` | `NORMAL` | Wet tail envelope shaping mode |
-| `trig_source` | Trigger Source | `Internal`, `External` | `Internal` | Gate/ducker detection signal (`External` is sidechain input channels 3/4, falls back to dry input when unconnected) |
+| `tail_mode` | Tail Mode | `NORMAL`, `SWELL`, `NONLIN` | `NORMAL` | Wet tail envelope shaping mode (`SWELL` suppresses the wet while dry input is active and swells it up after the dry stops; it does not time-reverse anything) |
+| `trig_source` | Trigger Source | `Internal`, `External` | `Internal` | Gate/ducker detection signal (`External` is sidechain input channels 3/4; a mono sidechain is detected as L = R; falls back to dry input when unconnected and shows `TRIG: EXT (INT)` on screen) |
+| `nonlin_hold_ms` | Nonlin Hold | `50 - 2000 ms` | `320 ms` | Hold time of the `NONLIN` tail mode (not linked to `Decay`). The editor knob is only shown in FDN modes when `NONLIN` is selected (in `CONV`, edit it from the host / automation only) |
+| `er_source` | ER Source | `Dry`, `Filtered` | `Dry` | Early-reflections tap source (`Filtered` is the dry signal through the input Low/High Cut, without pre-delay) |
+| `lofi_steps` | Lo-Fi Steps | `256 - 1024` | `384` | Lo-Fi quantization steps (`384` is the old fixed value, about 8.6 bit) |
+| `decay_rate` | Decay Rate | `1/4`, `1/2`, `1 Bar`, `2 Bars`, `10 Beats`, `4 Bars` | `10 Beats` | Note value for `Decay Sync` (`60 / BPM x beats`, capped at `10.0 s`). The default `10 Beats` is the same number of seconds as the old `60 / BPM x 10 s` rule. `4 Bars` is 16 beats (8 s at 120 BPM). Selectable from the combo next to the `D-SYNC` button in the editor's bottom strip |
+| `mix_law` | Mix Law | `Linear` / `Equal Power` | `Linear` | Mix law. `Linear` is the old `(1-m) * Dry + m * Wet`. `Equal Power` uses `cos` / `sin`, removing the 3 dB dip at 50% for uncorrelated wet. The bypass-fade tail follows the same law |
 
 ## Factory Presets
 
@@ -234,6 +240,14 @@ SD-Verb/
 ## Notes
 
 - In v1.6.0 the manufacturer code was unified from `Sdau` to `SgDr`, so the VST3 UID changes. Existing projects will not recognise the new build as the old plugin and need it re-inserted. The plugin code `Sdvb` and the vendor `SD-Audio` are unchanged.
+- In v1.6.2 the hold time of the `NONLIN` tail mode changed from 40% of `Decay` to the fixed `Nonlin Hold` value (default `320 ms`). Existing projects with a `Decay` other than `0.8 s` will sound different in `NONLIN`. Factory presets are all `NORMAL` and are unaffected.
+- In v1.6.2 the algorithm-switch behaviour changed. Switches inside the FDN family now keep the tail, and switches that change topology fade the wet briefly. The wet level change right after a switch is smaller than before.
+- In v1.6.2 `Freeze` in `CONV` returns to 0. Existing projects with `Freeze` on in `CONV` will load with `Freeze` off.
+- In v1.6.2 mono output is supported. The stereo mix is folded to `0.5 * (L + R)`. Existing projects with mono output used to pass the dry signal only, without reverb; they now get reverb.
+- In v1.6.2 the ducker `Ratio` became a true dB ratio. The excess over the threshold is reduced by `(1 - 1 / Ratio)`, so `Ratio 1.0` is no reduction. It used to duck even at `Ratio 1.0`, so existing projects that used ducking (8 factory presets: `Main Lead - Tight Ducking`, `Main Lead - 1/16 Gate`, `Harmony / Backing - Wide`, `Vocal - Short Room + Duck`, `Drum Kit - Tight Room`, `Main Lead - 1/16 Sync Pre-Delay`, `Vocal - Bright Plate`, `Vocal - BPM Sync + Wet EQ`) need a higher `Ratio` for the same amount of ducking.
+- In v1.6.2 ducking `2-Stage` became a two-stage release (closes fast, returns 4x slower). The old widening while ducking is gone, so it no longer doubles the `Width` knob.
+- In v1.6.2 `Decay Sync` follows a note value. The default note value is `10 Beats`, the same number of seconds as the old `60 / BPM x 10 s` rule, so the `Decay` seconds of existing projects do not change. `4 Bars` is 16 beats (8 s at 120 BPM).
+- In v1.6.2 A/B recall notifies the host. Recalling A/B during automation playback is overwritten by the next automation point.
 - The external sidechain is disabled by default (`Trigger Source` defaults to `Internal`), so existing projects behave as before.
 - This plugin was created with the support of generative AI. Support for environment-specific issues and feature requests may not be available. Pull requests for bug fixes are welcome.
 - The author is not responsible for any damage or problems arising from the use of this software.

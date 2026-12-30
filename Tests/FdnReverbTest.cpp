@@ -517,7 +517,14 @@ void checkPowReduction()
     // Sound fingerprint vs the pre-change code (impulse sweep).
     // Energy/peak references are from the pre-change code; the
     // checksum references were re-captured on 2026-12-22 when the
-    // checksum switched to a weighted absolute sum.
+    // checksum switched to a weighted absolute sum. The four FDN
+    // entries were re-captured on 2026-12-30 for v1.6.2 (F4): the
+    // read-position glide lags the swept delay lengths by ~1.5-3.4
+    // samples, which shifts the tail (energy +0.36% at most,
+    // checksum +0.74% at most, peak -4.4% at most). Verified by
+    // forcing the glide to snap (alpha 1.0): the old values return
+    // exactly, so the drift is the glide lag alone. METAL/SPRING
+    // do not use the FDN read positions and are unchanged.
     // DENSE/SHIMMER must be bit-identical in exact arithmetic;
     // METAL/SPRING use gR = gL * c, which differs from the direct
     // pow by a few float ulps. The 1e-3 relative tolerance also
@@ -537,12 +544,12 @@ void checkPowReduction()
         double energy, peak, checksum;
     };
     const Fingerprint fingerprints[] = {
-        { "DENSE band-off", sdverb::FdnReverb::Algorithm::Dense,   1.0f, 1.0f, 1.0f, 5.0128078428736371, 0.26306211948394775, 14360.563450093896 },
-        { "DENSE band-on",  sdverb::FdnReverb::Algorithm::Dense,   2.0f, 0.5f, 3.0f, 4.78712598843655,   0.26092961430549622, 12689.35670859821 },
-        { "DENSE band-low", sdverb::FdnReverb::Algorithm::Dense,   2.5f, 1.0f, 1.0f, 5.3238347693483412, 0.26322722434997559, 17355.37459331553 },
+        { "DENSE band-off", sdverb::FdnReverb::Algorithm::Dense,   1.0f, 1.0f, 1.0f, 5.0142675913210928, 0.25158542394638062, 14329.153827124843 },
+        { "DENSE band-on",  sdverb::FdnReverb::Algorithm::Dense,   2.0f, 0.5f, 3.0f, 4.7873576170245231, 0.25158542394638062, 12712.987550828113 },
+        { "DENSE band-low", sdverb::FdnReverb::Algorithm::Dense,   2.5f, 1.0f, 1.0f, 5.3429741095879031, 0.25158542394638062, 17483.615106312573 },
         { "METAL",          sdverb::FdnReverb::Algorithm::Metal,   1.0f, 1.0f, 1.0f, 2.4007173597243381, 0.13476055860519409, 9398.0756787139362 },
         { "SPRING",         sdverb::FdnReverb::Algorithm::Spring,  1.0f, 1.0f, 1.0f, 2.5049744023315643, 0.09311956912279129, 11252.232631318673 },
-        { "SHIMMER",        sdverb::FdnReverb::Algorithm::Shimmer, 1.0f, 1.0f, 1.0f, 5.0095256142117783, 0.26306211948394775, 14339.144193705373 },
+        { "SHIMMER",        sdverb::FdnReverb::Algorithm::Shimmer, 1.0f, 1.0f, 1.0f, 5.0125190741884458, 0.25158542394638062, 14317.589174436136 },
     };
     for (const auto& fp : fingerprints)
     {
