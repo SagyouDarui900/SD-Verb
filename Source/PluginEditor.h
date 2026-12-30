@@ -121,6 +121,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& event) override;
 
 private:
     struct LabeledKnob
@@ -140,12 +141,12 @@ private:
     void updateSidebarReadouts();
     void updateVisualizerShape();
     void applyTheme();
-    void rebuildSidebarDecorPath();
-    void rebuildMainDecorPath();
+    void drawFlowStrip(juce::Graphics& g, const juce::Rectangle<float>& area, float sc);
 
     SDVerbAudioProcessor& audioProcessor;
     sdverb::RetroLookAndFeel lookAndFeel;
     sdverb::VerbVisualizer visualizer;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     juce::ComboBox presetBox;
     int lastPresetIdx = -1;
 
@@ -222,6 +223,9 @@ private:
     LabeledKnob erSizeKnob;
     juce::TextButton outLimitButton { "LIMIT: ON" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> outLimitAttachment;
+    // Plan B bottom strip: MIX LAW toggle (0 = Linear, 1 = Equal Power)
+    juce::TextButton mixLawButton { "LAW: LINEAR" };
+    int lastMixLaw = -1;
 
     // Button attachments
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> gateActiveAttachment;
@@ -232,38 +236,16 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> decaySyncAttachment;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bpmHostAttachment;
 
-    // Cached decor paths (rebuilt in resized() only, never in paint()),
-    // grouped by stroke width / colour layer (widths are the
-    // sd::ui::kLineMain / kLineMid / kLineSub hierarchy):
-    //  - main frame: main-width textInverted (Zone A/B outer FDN loop)
-    //  - aux frame: auxiliary-width subDecor (parallel inner frames,
-    //    gusset inner triangles, partial inner frame)
-    //  - taps: mid-width textInverted branch lines, vias filled
-    //  - gussets: auxiliary-width textInverted outer triangles
-    //  - honeycomb cells: subDecor accent / textInverted fills,
-    //    textInverted outlines and mainAccent inner frames on
-    //    every cell (no dark fills)
-    //  - main area Zone C gutter wiring: auxiliary-width borderLine
-    juce::Path decorMainFramePath;
-    juce::Path decorAuxFramePath;
-    juce::Path decorTapPath;
-    juce::Path decorViaFillPath;
-    juce::Path decorGussetPath;
-    juce::Path decorAccentCellFillPath;
-    juce::Path decorLightCellFillPath;
-    juce::Path decorAccentCellOutlinePath;
-    juce::Path decorLightCellOutlinePath;
-    juce::Path decorCellInnerPath;
-    juce::Path mainDecorStrokePath;
-    // Stepped fade vias in the sidebar loop (first centre cached
-    // here in device coordinates; spacing is in base pixels and
-    // sd::ui::drawFadeVias applies the scale and alpha steps).
-    juce::Point<float> decorFadeViaFirst;
-    float decorFadeViaSpacing = 11.0f;
+    // Plan B FLOW strip node hit-test boxes (updated in drawFlowStrip / resized)
+    struct FlowNodeHit { juce::Rectangle<float> rect; int targetCol; };
+    std::array<FlowNodeHit, 9> flowNodes {};
+    int highlightColIdx = -1;
+    int highlightFramesLeft = 0;
 
-    // Cached state for sidebar redraw optimization
+    // Cached state for redraw optimization
     int lastGateState = -1;
     float lastDecayVal = -1.0f;
+    double lastKnownBpm = 120.0;
     float lastHoldVal = -1.0f;
     int lastHoldRateIdx = -1;
     bool lastHoldSync = false;

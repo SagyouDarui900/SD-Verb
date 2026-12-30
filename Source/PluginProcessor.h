@@ -105,6 +105,7 @@ public:
 
     int getGateStateAtomic() const noexcept { return gateStateAtomic.load(std::memory_order_relaxed); }
     float getDuckGainAtomic() const noexcept { return duckGainAtomic.load(std::memory_order_relaxed); }
+    bool isLimiterActive() const noexcept { return outLimActiveAtomic.load(std::memory_order_relaxed); }
     bool isAudioSilent() const noexcept { return audioSilentAtomic.load(std::memory_order_relaxed); }
     double getLastKnownBpm() const noexcept { return lastBpmAtomic.load(std::memory_order_relaxed); }
     // v1.6.2 (F2): whether the SHIMMER read is currently skipped
@@ -476,6 +477,7 @@ private:
 
     std::atomic<int> gateStateAtomic { static_cast<int>(sdverb::GateDucker::GateState::Bypass) };
     std::atomic<float> duckGainAtomic { 1.0f };
+    std::atomic<bool> outLimActiveAtomic { false };
     std::atomic<bool> audioSilentAtomic { false };
     std::atomic<double> lastBpmAtomic { 120.0 };
     std::atomic<int> currentProgramAtomic { 0 };

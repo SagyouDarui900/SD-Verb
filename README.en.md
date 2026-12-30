@@ -7,7 +7,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **Format**: VST3 (64-bit)
 - **Supported OS**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.6.2
+- **Version**: 1.6.3
 - **License**: MIT License (plugin source code). The VST3 binary built with JUCE 8 is distributed under the AGPLv3 terms (see "License")
 
 ## Features
@@ -37,7 +37,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
   - Zero latency (0 samples PDC), no dynamic memory allocation on the audio thread, `5.0 ms` parameter smoothing, and an output limiter (ceiling `-0.2 dBFS`). The limiter detects sample peaks, not true peaks. No lookahead is used, so the latency stays at 0 samples.
   - Mono output folds the stereo mix to `0.5 * (L + R)`.
   - On host bypass, the reverb tail fades out over about `100 ms` before the internal state is reset. Un-bypassing mid-fade resumes the remaining tail. Bypassing also clears the envelope scope display.
-  - Fixed-aspect-ratio resize (base `720 x 560 px`, minimum `540 x 420 px`, maximum `1440 x 1120 px`) and a 160-point (`1.28 s`) envelope scope.
+  - Fixed-aspect-ratio resize (base `800 x 524 px`, minimum `680 x 445 px`, maximum `1600 x 1048 px`), a Monitor Deck (reverb envelope diagram `EFFECTIVE SHAPE` plus live `DRY / WET / GR` meters, gate state lamps, and `LIM` indicator), and a clickable signal flow strip (`FLOW`).
 - **Display and fonts**
   - The color scheme is a fixed Light / Orange palette with no theme switching.
   - The embedded fonts are Audiowide (display) and Share Tech Mono (numeric).
@@ -51,15 +51,22 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **FDN (Feedback Delay Network)**: A reverb method that mixes the outputs of multiple delay lines through a matrix and feeds them back to the inputs to generate reverberation.
 - **Schroeder Reverb**: A reverb method that combines parallel comb filters and series allpass filters to generate reverberation.
 - **Convolution Reverb**: A reverb method that reproduces the reverberation of a space by convolving the input signal with a recorded or generated impulse response (IR).
-- **Reverb Ducking**: A process that lowers the gain of the wet reverb signal while the dry signal is present, so the dry signal stays clear when it repeats.
+- **Reverb Ducking**: A process that lowers the gain of the wet reverb signal while the dry signal is present, reducing overlap between dry and wet.
 - **Gated Reverb**: A reverb configuration that holds the wet tail for a set hold time after the input falls below a threshold, then cuts it off over a set release time.
 - **Diffusion**: The amount of mixing between delay lines in the FDN feedback matrix. A larger value gives a denser reverb.
+- **FWHT (Fast Walsh-Hadamard Transform)**: An orthogonal matrix mixing method for 8 channels computed with additions and subtractions instead of multiplications.
+- **PDC (Plugin Delay Compensation)**: Reporting internal processing latency to the DAW so playback stays aligned with other tracks. This plugin introduces 0 samples of latency.
+- **Hysteresis**: A gap between the gate open and close thresholds (`-3.0 dB` in this plugin) to prevent rapid toggling near the threshold.
+- **Sample Peak / True Peak**: Sample peak is the maximum absolute discrete sample value; true peak is the interpolated continuous-waveform peak measured with oversampling.
+- **dB Ratio (Ducker Ratio)**: Gain reduction computed as `excess dB x (1 - 1 / Ratio)`. For example, `+6 dB` above threshold with `Ratio 2.0` reduces the wet signal by `-3 dB`.
+- **Equal-Power Fade / Uncorrelated**: An equal-power fade uses `cos` / `sin` curves to avoid the level dip at the midpoint when crossfading two uncorrelated signals.
 
 ## Usage
 
-1. Select a reverb method from the 9 modes in the algorithm menu at the top of the left column. Mode-specific parameters (`MOD`, `SHIMMER`, `CONV`) are shown only when their mode is selected.
+1. Select a reverb method from the 9 modes in the algorithm menu at the top of `1. SPACE CORE`. Mode-specific parameters (`MOD`, `SHIMMER`, `CONV`) are shown only when their mode is selected.
 2. Adjust the basic space characteristics with `Size`, `Decay`, `Damping`, and `Pre-Delay`.
-3. If needed, set the Wet EQ, early reflections, L/R Delay, or tempo sync in the `WET & SYNC` section at the bottom.
+3. If needed, set the Wet EQ, early reflections, L/R Delay, Mix Law, or tempo sync in `4. WET EQ, EARLY REFLECTIONS & SYNC` at the bottom.
+4. Click a block in the `FLOW` strip to temporarily highlight its corresponding section header.
 
 ### Screen operations
 
@@ -72,7 +79,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 | Right-click (knob) | Show the DAW host parameter menu |
 | `A` / `B` buttons | Switch A/B slots. Stores and recalls the state, notifying the host for each parameter on recall |
 | `MIX LOCK` button | Keep the Mix value fixed when switching presets |
-| Drag the bottom-right corner of the window | Resize while keeping the aspect ratio (`720:560`) |
+| Drag the bottom-right corner of the window | Resize while keeping the aspect ratio (`800:524`) |
 
 ## Parameters
 
@@ -80,7 +87,7 @@ All 54 parameters support DAW automation and project save.
 
 | Parameter ID | Name | Range / Options | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection. Switches inside the FDN family (`DENSE` / `PLATE` / `MOD` / `SHIMMER` / `CHAMBER` / `ROOM`) keep the tail and glide the delay lengths over a few ms. The glide also applies when `Size` / `Decay` are moved, not only on algorithm switches, so the read positions follow about 3 ms behind. Switches that change topology (FDN <-> Schroeder <-> `CONV`) fade the wet out with an about `8 ms` equal-power fade before switching; the dry signal is never muted |
+| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | Reverb algorithm selection. Switches inside the FDN family (`DENSE` / `PLATE` / `MOD` / `SHIMMER` / `CHAMBER` / `ROOM`) keep the tail and change the delay lengths continuously over a few ms. This tracking also applies when `Size` / `Decay` are moved, not only on algorithm switches, so the read positions follow about 3 ms behind. Switches that change topology (FDN <-> Schroeder <-> `CONV`) fade the wet out with an equal-power fade of about `8 ms` before switching; the dry signal is never muted |
 | `size` | Size | `10.0 - 100.0 %` | `35.0 %` | Room size scaling (in `CONV`, the IR length used, `10-100%`) |
 | `decay` | Decay | `0.05 - 10.00 s` | `0.80 s` | Reverb decay time (RT60). In `CONV` it is applied to the IR as a `10^(-3t/Decay)` envelope, multiplied with the IR's own decay, so the shorter of the two sets the tail length |
 | `pdly_sync` | Pre-Delay Sync | `OFF` / `ON` | `OFF` | Switch pre-delay between milliseconds and tempo sync |
@@ -133,7 +140,7 @@ All 54 parameters support DAW automation and project save.
 | `er_source` | ER Source | `Dry`, `Filtered` | `Dry` | Early-reflections tap source (`Filtered` is the dry signal through the input Low/High Cut, without pre-delay) |
 | `lofi_steps` | Lo-Fi Steps | `256 - 1024` | `384` | Lo-Fi quantization steps (`384` is the old fixed value, about 8.6 bit) |
 | `decay_rate` | Decay Rate | `1/4`, `1/2`, `1 Bar`, `2 Bars`, `10 Beats`, `4 Bars` | `10 Beats` | Note value for `Decay Sync` (`60 / BPM x beats`, capped at `10.0 s`). The default `10 Beats` is the same number of seconds as the old `60 / BPM x 10 s` rule. `4 Bars` is 16 beats (8 s at 120 BPM). Selectable from the combo next to the `D-SYNC` button in the editor's bottom strip |
-| `mix_law` | Mix Law | `Linear` / `Equal Power` | `Linear` | Mix law. `Linear` is the old `(1-m) * Dry + m * Wet`. `Equal Power` uses `cos` / `sin`, removing the 3 dB dip at 50% for uncorrelated wet. The bypass-fade tail follows the same law |
+| `mix_law` | Mix Law | `Linear` / `Equal Power` | `Linear` | Mix law. `Linear` is the old `(1-m) * Dry + m * Wet`. `Equal Power` uses `cos` / `sin`, removing the 3 dB level drop at 50% for uncorrelated wet. Selectable via the `LAW: LINEAR` / `LAW: EQ PWR` button on the bottom strip. The bypass-fade tail follows the same law |
 
 ## Factory Presets
 
@@ -161,7 +168,7 @@ All 54 parameters support DAW automation and project save.
 
 ### Installation
 
-#### Installer (recommended)
+#### Installer (automatic placement and uninstaller)
 
 1. Download `SD-Verb-<version>-win64-setup.exe` from the GitHub Releases page and run it. `SD-Verb.vst3` is placed in the following directory.
    ```text
@@ -202,7 +209,7 @@ The build output is `build/SDVerb_artefacts/Release/VST3/SD-Verb.vst3`.
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`
+- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`, `V162FeaturesTest`
 
 ## Notes on Specifications
 
@@ -257,4 +264,4 @@ SD-Verb/
 - **Plugin source code**: [MIT License](LICENSE) (Copyright (c) 2026 🈂️行)
 - **Embedded fonts** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1 (`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`)
 - **VST3 binary built with JUCE 8**: distributed under the [GNU Affero General Public License v3.0](LICENSE-AGPLv3.txt). JUCE 8 is available under AGPLv3 or a commercial license; this plugin is distributed under AGPLv3. See also the [JUCE license terms](https://juce.com/juce-8-licence/).
-- Note that the license wording here is an organization of the wording, not legal advice. Consult a specialist when a license decision is needed.
+- Note that the license notes above summarize the license terms and are not legal advice. Consult a specialist when a license decision is needed.

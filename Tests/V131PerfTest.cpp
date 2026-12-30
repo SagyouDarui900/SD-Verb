@@ -391,7 +391,7 @@ void testTimings()
         for (int i = 0; i < n; ++i)
         {
             const auto r = gd.processSample(sig[static_cast<size_t>(i)], sig[static_cast<size_t>(i)],
-                                            true, -24.0f, 3528, 30.0f, 50.0f);
+                                            true, -24.0f, 3528, 30.0f, 50.0f, -36.0f, 4.0f);
             acc += r.gateGain + r.duckGain;
         }
         return acc;

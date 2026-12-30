@@ -7,7 +7,7 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (x64)
 - **フレームワーク**: JUCE 8 (C++20)
-- **バージョン**: 1.6.2
+- **バージョン**: 1.6.3
 - **ライセンス**: MIT License（本体ソースコード）。JUCE 8 でビルドした VST3 バイナリには AGPLv3 の条件が適用されます（「ライセンス」を参照）
 
 ## 主な機能
@@ -37,7 +37,7 @@
   - ゼロレイテンシ（PDC 0 サンプル）、オーディオスレッドでの動的メモリ確保なし、`5.0 ms` のパラメータスムージング、および出力リミッター（シーリング `-0.2 dBFS`）を備えています。リミッターの検出はサンプルピークであり、トゥルーピークではありません。先読みは入れていないため、レイテンシは 0 サンプルのままです。
   - モノラル出力ではステレオで処理したあと `0.5 * (L + R)` を出力します。
   - ホストバイパス時は残響テールを約 `100 ms` かけてフェードアウトしてから内部状態をリセットします。フェード中にバイパスを解除すると、残っていたテールがそのまま続きます。バイパス時はエンベロープスコープの表示も消去されます。
-  - アスペクト比固定リサイズ（基準 `720 × 560 px`、最小 `540 × 420 px`、最大 `1440 × 1120 px`）、`160` 点（`1.28 s`）のエンベロープスコープを搭載しています。
+  - アスペクト比固定リサイズ（基準 `800 × 524 px`、最小 `680 × 445 px`、最大 `1600 × 1048 px`）、Monitor Deck（残響エンベロープの概念図 `EFFECTIVE SHAPE` とライブ `DRY / WET / GR` メーター、ゲート状態ランプ、`LIM` 表示）、およびシグナルフロー帯（`FLOW`）を搭載しています。
 - **表示とフォント**
   - 配色は Light / Orange 固定パレットで、テーマ切替はありません。
   - 組み込みフォントは表示用の Audiowide と数値用の Share Tech Mono です。
@@ -51,15 +51,22 @@
 - **FDN (Feedback Delay Network)**: 複数の遅延線（ディレイライン）の出力を行列で混合し、入力側へ帰還させて残響を生成する方式です。
 - **Schroeder 型リバーブ**: 並列コムフィルタと直列オールパスフィルタを組み合わせて残響を生成する方式です。
 - **コンボリューションリバーブ**: 録音または生成したインパルスレスポンス（IR）と入力信号を畳み込むことで空間の残響を再現する方式です。
-- **リバーブダッキング (Reverb Ducking)**: 原音（Dry 信号）の音量に応じて残響音（Wet 信号）のゲインを一時的に下げ、原音が連続する際の音の濁りを抑える処理です。
+- **リバーブダッキング (Reverb Ducking)**: 原音（Dry 信号）の音量に応じて残響音（Wet 信号）のゲインを一時的に下げ、原音と残響音の重なりを抑える処理です。
 - **ゲートリバーブ (Gated Reverb)**: 入力音が閾値を下回った後、設定した保持時間（Hold）だけ残響を維持し、その後指定したリリース時間で急激に遮断する処理です。
 - **Diffusion（拡散度）**: FDN 帰還行列における各ディレイライン間の混合度合いです。値が大きいほど残響の密度が高まります。
+- **FWHT (Fast Walsh-Hadamard Transform)**: 8 チャンネルの信号を互いに混合する直交行列演算を、乗算ではなく加減算のみで高速に行う計算手法です。
+- **PDC (Plugin Delay Compensation)**: プラグイン内部の処理遅延を DAW へ通知して他トラックと再生位置を揃える機能です。本プラグインは遅延が 0 サンプルです。
+- **ヒステリシス**: ゲートが開く閾値と閉じる閾値に差（本プラグインでは `-3.0 dB`）を設け、境界付近での頻繁な開閉を防ぐ仕組みです。
+- **サンプルピーク / トゥルーピーク**: サンプルピークは離散サンプル値そのものの最大絶対値、トゥルーピークはオーバーサンプリングで補間した連続波形の最大値です。
+- **dB 比（ダッカーの Ratio）**: 閾値を超えた dB 量に対し `超過 dB × (1 - 1 / Ratio)` だけ減衰させる計算です。例えば超過が `+6 dB`・`Ratio 2.0` なら `-3 dB` 下げます。
+- **等パワーフェード / 無相関**: 等パワーフェードは `cos` / `sin` のカーブを使い、互いに相関がない（波形が一致しない）2 信号を混合する際の中間点での音量低下を防ぎます。
 
 ## 操作方法
 
-1. 左列上部のアルゴリズム選択メニューで 9 種類のモードから残響方式を選びます。モード固有のパラメータ（`MOD`、`SHIMMER`、`CONV`）は選択時にのみ表示されます。
+1. `1. SPACE CORE` 列上部のアルゴリズム選択メニューで 9 種類のモードから残響方式を選びます。モード固有のパラメータ（`MOD`、`SHIMMER`、`CONV`）は選択時にのみ表示されます。
 2. `Size`、`Decay`、`Damping`、`Pre-Delay` で空間の基本特性を調整します。
-3. 必要に応じて下部の `WET & SYNC` セクションで Wet EQ、初期反射、L/R Delay、またはテンポ同期を設定します。
+3. 必要に応じて下部の `4. WET EQ, EARLY REFLECTIONS & SYNC` セクションで Wet EQ、初期反射、L/R Delay、Mix Law、またはテンポ同期を設定します。
+4. `FLOW` 帯の各ブロックをクリックすると、対応するセクションヘッダーが一時的に強調表示されます。
 
 ### 画面操作
 
@@ -72,7 +79,7 @@
 | 右クリック（ノブ） | DAW ホストのパラメータメニュー表示 |
 | `A` / `B` ボタン | A/B スロットの切り替え。状態の保存と呼び出しを行い、呼び出し時に各パラメータをホストへ通知する |
 | `MIX LOCK` ボタン | プリセット切替時に Mix 値を固定する |
-| ウィンドウ右下隅のドラッグ | アスペクト比（`720:560`）を保持したリサイズ |
+| ウィンドウ右下隅のドラッグ | アスペクト比（`800:524`）を保持したリサイズ |
 
 ## パラメータ一覧
 
@@ -80,7 +87,7 @@
 
 | パラメータ ID | 表示名 | 範囲 / 選択肢 | 初期値 | 説明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | 残響アルゴリズムの選択。FDN 系同士（`DENSE` / `PLATE` / `MOD` / `SHIMMER` / `CHAMBER` / `ROOM`）の切替ではテールを維持し、ディレイ長を数 ms で滑らせる。なお、ディレイ長の滑らせはアルゴ切替時だけでなく `Size` / `Decay` の操作時にも掛かり、読み出し位置が約 3 ms 遅れて追従する。トポロジが変わる切替（FDN ↔ Schroeder ↔ `CONV`）ではウェットを約 `8 ms` の等パワーフェードで落としてから切り替え、ドライは途切れない |
+| `algo` | Mode | `DENSE`, `METAL`, `PLATE`, `MOD`, `SHIMMER`, `SPRING`, `CONV`, `CHAMBER`, `ROOM` | `DENSE` | 残響アルゴリズムの選択。FDN 系同士（`DENSE` / `PLATE` / `MOD` / `SHIMMER` / `CHAMBER` / `ROOM`）の切替ではテールを維持し、ディレイ長を数 ms かけて連続的に変化させる。この遅延時間の追従処理はアルゴ切替時だけでなく `Size` / `Decay` の操作時にも掛かり、読み出し位置が約 3 ms 遅れて追従する。トポロジが変わる切替（FDN ↔ Schroeder ↔ `CONV`）ではウェットを約 `8 ms` の等パワーフェードで落としてから切り替え、ドライは途切れない |
 | `size` | Size | `10.0 〜 100.0 %` | `35.0 %` | 空間サイズ倍率（`CONV` では IR 使用長 `10〜100%`） |
 | `decay` | Decay | `0.05 〜 10.00 s` | `0.80 s` | 残響の減衰時間（RT60）。`CONV` では IR に `10^(-3t/Decay)` のエンベロープとして掛かり、IR 自身の減衰と掛け合わされて短い方がテイル長を決める |
 | `pdly_sync` | Pre-Delay Sync | `Off` / `On` | `Off` | Pre-Delay の ms / テンポ同期切替 |
@@ -133,7 +140,7 @@
 | `er_source` | ER Source | `Dry`, `Filtered` | `Dry` | 初期反射の取り出し点（`Filtered` は入力 Low/High Cut を通した原音。プリディレイは通らない） |
 | `lofi_steps` | Lo-Fi Steps | `256 〜 1024` | `384` | Lo-Fi 量子化の段数（`384` は従来の固定値、約 8.6 bit） |
 | `decay_rate` | Decay Rate | `1/4`、`1/2`、`1 Bar`、`2 Bars`、`10 Beats`、`4 Bars` | `10 Beats` | `Decay Sync` オン時の Decay の音価（`60 / BPM × 拍数`、上限 `10.0 s`）。既定の `10 Beats` は従来の `60 / BPM × 10 秒` と同じ秒数。`4 Bars` は 16 拍（120 BPM で 8 秒）。エディタの下部ストリップの `D-SYNC` ボタンの隣のコンボで選べる |
-| `mix_law` | Mix Law | `Linear` / `Equal Power` | `Linear` | Mix の混合則。`Linear` は従来の `(1-m) * Dry + m * Wet`。`Equal Power` は `cos` / `sin` で、無相関の Wet が 50% で 3 dB 下がる落ちを解消する。バイパスフェード中のテイルも同じ混合則で鳴る |
+| `mix_law` | Mix Law | `Linear` / `Equal Power` | `Linear` | Mix の混合則。`Linear` は従来の `(1-m) * Dry + m * Wet`。`Equal Power` は `cos` / `sin` で、無相関の Wet が 50% で 3 dB 下がる音量低下をなくす。下部ストリップ右端の `LAW: LINEAR` / `LAW: EQ PWR` ボタンで切り替えられる。バイパスフェード中のテイルも同じ混合則で鳴る |
 
 ## プリセット一覧
 
@@ -141,7 +148,7 @@
 | :---: | :--- | :---: | :--- |
 | 0 | `Default (Init)` | `DENSE` | 初期設定（`Decay 0.80 s`, `Mix 30%`） |
 | 1 | `Main Lead - Tight Ducking` | `DENSE` | `Ducking 55%`, `Low Cut 220 Hz` による主旋律向け設定 |
-| 2 | `Main Lead - 1/16 Gate` | `DENSE` | 16 分音符同期ゲートによる刻み向け設定 |
+| 2 | `Main Lead - 1/16 Gate` | `DENSE` | 16 分音符間隔で残響を区切る同期ゲート設定 |
 | 3 | `Harmony / Backing - Wide` | `DENSE` | `Width 165%`, `300 Hz〜8.5 kHz` 帯域制限のハモリ向け設定 |
 | 4 | `Vocal - Short Room + Duck` | `DENSE` | `Pre-Delay 20 ms`, `Ducking 45%` のボーカル向け設定 |
 | 5 | `Drum Snare - Gated Metal` | `METAL` | `Hold 120 ms` / `Release 35 ms` のゲートリバーブ設定 |
@@ -161,7 +168,7 @@
 
 ### インストール
 
-#### インストーラー版（推奨）
+#### インストーラー版（自動配置・アンインストール対応）
 
 1. GitHub の Releases ページから `SD-Verb-<バージョン>-win64-setup.exe` を取得し、実行します。`SD-Verb.vst3` は次のディレクトリに配置されます。
    ```text
@@ -202,7 +209,7 @@ cmake --build build --config Release -- /nr:false /m:1
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`
+- `FdnReverbTest`, `GateDuckerTest`, `ErBalReproTest`, `ProcessorTest`, `V130FeaturesTest`, `V131PerfTest`, `V132FixesTest`, `V140Light4Test`, `V150FeaturesTest`, `V160AuditFixesTest`, `V162FeaturesTest`
 
 ## 仕様上の補足
 
@@ -239,7 +246,7 @@ SD-Verb/
 
 ## 注意事項
 
-- v1.6.0 でメーカーコードを `Sdau` から `SgDr` へ統一したため、VST3 の UID が変わります。既存のプロジェクトでは旧バージョンとして認識されず、プラグインの挿し直しが必要です。プラグインコード `Sdvb` と Vendor `SD-Audio` は変わりません。
+- v1.6.0 でメーカーコードを `Sdau` から `SgDr` へ統一したため、VST3 の UID が変わります。既存のプロジェクトでは旧バージョンとして認識されず、プラグインの再挿入が必要です。プラグインコード `Sdvb` と Vendor `SD-Audio` は変わりません。
 - v1.6.2 で `NONLIN` テイルモードの保持時間が `Decay` の 40% から `Nonlin Hold`（既定 `320 ms`）の固定値に変わりました。`Decay` が `0.8 s` 以外の既存プロジェクトでは `NONLIN` の音が変わります。ファクトリプリセットはすべて `NORMAL` のため影響を受けません。
 - v1.6.2 でアルゴリズム切替の挙動が変わりました。FDN 系同士の切替ではテールが維持されるようになり、トポロジが変わる切替ではウェットの短いフェードが入ります。切替直後のウェットの音量変化は以前より小さくなります。
 - v1.6.2 で `CONV` の `Freeze` は `0` に戻るようになりました。`CONV` で `Freeze` をオンにしていた既存プロジェクトでは、読み込み後に `Freeze` がオフになります。
@@ -257,4 +264,4 @@ SD-Verb/
 - **本体ソースコード**: [MIT License](LICENSE)（Copyright (c) 2026 🈂️行）
 - **組み込みフォント** (`Audiowide`, `Share Tech Mono`): SIL Open Font License 1.1（`Resources/Fonts/Audiowide-OFL.txt`, `Resources/Fonts/ShareTechMono-OFL.txt`）
 - **JUCE 8 でビルドした VST3 バイナリ**: [GNU Affero General Public License v3.0](LICENSE-AGPLv3.txt) の条件が適用されます。JUCE 8 は AGPLv3 / 商用ライセンスの二択で、本プラグインは AGPLv3 のまま配布します。JUCE のライセンス条項は [JUCE ライセンス条項](https://juce.com/juce-8-licence/) も参照してください。
-- なお、ここでのライセンス表記は文言の整理であり、法的助言ではありません。ライセンスの判断が必要な場合は専門家に確認してください。
+- なお、ここでのライセンス表記はライセンス条件の要約であり、法的助言ではありません。ライセンスの判断が必要な場合は専門家に確認してください。

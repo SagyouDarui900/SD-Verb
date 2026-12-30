@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../Source/PluginProcessor.h"
+#include "../Source/StrictParse.h"
 #include "../Source/dsp/FdnReverb.h"
 #include "../Source/dsp/RateTables.h"
 
@@ -1306,6 +1307,16 @@ void testLimiterSamplePeakZeroLatency()
     std::cout << "  F9 limiter sample peak, zero latency: OK\n";
 }
 
+void testParseFreqValueUnitless()
+{
+    CHECK(std::abs(sdverb::parseFreqValue("500", -1.0) - 500.0) < 1e-6);
+    CHECK(std::abs(sdverb::parseFreqValue("1.5 kHz", -1.0) - 1500.0) < 1e-6);
+    CHECK(std::abs(sdverb::parseFreqValue("2k", -1.0) - 2000.0) < 1e-6);
+    CHECK(std::abs(sdverb::parseFreqValue("250Hz", -1.0) - 250.0) < 1e-6);
+    CHECK(std::abs(sdverb::parseFreqValue("abc", 42.0) - 42.0) < 1e-6);
+    std::cout << "  parseFreqValue unitless/suffix handling: OK\n";
+}
+
 } // namespace
 
 int main()
@@ -1313,6 +1324,7 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInit;
 
     std::cout << "Running V162FeaturesTest...\n";
+    testParseFreqValueUnitless();
     testTailModeRenameAndDefaults();
     testNonlinHoldNotLinkedToDecay();
     testShimmerNormalization();

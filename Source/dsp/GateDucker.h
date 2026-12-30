@@ -65,6 +65,8 @@ public:
     void reset() noexcept
     {
         envIn = 0.0f;
+        // Start gateGain at 1.0f even though the state resets to Shut so
+        // enabling the gate on silence ramps smoothly instead of clicking.
         gateGain = 1.0f;
         duckGain = 1.0f;
         duckGain2 = 1.0f;

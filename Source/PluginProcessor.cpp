@@ -443,6 +443,7 @@ void SDVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     outLimAttackAlpha  = std::exp(-1.0f / (0.001f * static_cast<float>(safeSr)));
     outLimReleaseAlpha = std::exp(-1.0f / (0.100f * static_cast<float>(safeSr)));
     outLimGain = 1.0f;
+    outLimActiveAtomic.store(false, std::memory_order_relaxed);
     outLimCeilingLin = std::pow(10.0f, kOutCeilingDb / 20.0f);
 
     sizeSmooth.setCurrentAndTargetValue(sizeParam->load());
@@ -764,6 +765,7 @@ void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSam
     // cannot be hoisted by the compiler); the audio thread owns this
     // state, so writing it back at the end is exact.
     float limGain = outLimGain;
+    bool limActive = false;
     const float atkAlpha = outLimAttackAlpha;
     const float relAlpha = outLimReleaseAlpha;
     for (int i = 0; i < numSamples; ++i)
@@ -783,12 +785,15 @@ void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSam
                     limGain = relAlpha * limGain + (1.0f - relAlpha) * target;
                 l = std::clamp(l * limGain, -ceilingLin, ceilingLin);
                 r = std::clamp(r * limGain, -ceilingLin, ceilingLin);
+                limActive = true;
             }
             else if (limGain < 1.0f)
             {
                 limGain = relAlpha * limGain + (1.0f - relAlpha) * 1.0f;
                 l *= limGain;
                 r *= limGain;
+                if (limGain < 0.999f)
+                    limActive = true;
             }
         }
         else if (limGain < 1.0f)
@@ -804,6 +809,7 @@ void SDVerbAudioProcessor::applyOutputStage(float* outL, float* outR, int numSam
         outR[i] = sdverb::sanitizeFinite(r);
     }
     outLimGain = std::isfinite(limGain) ? limGain : 1.0f;
+    outLimActiveAtomic.store(limActive, std::memory_order_relaxed);
 }
 
 // v1.6.2 (F10): folds a finished stereo mix to mono in place:
@@ -1478,6 +1484,7 @@ void SDVerbAudioProcessor::resetDspState()
     convolution.reset();
     convWetPost.reset();
     outLimGain = 1.0f;
+    outLimActiveAtomic.store(false, std::memory_order_relaxed);
     tailGain = 1.0f;
     tailDryEnv = 0.0f;
     tailSamplesSinceDryEnd = 1 << 24;
@@ -2349,6 +2356,7 @@ void SDVerbAudioProcessor::setStateInformation(const void* data, int sizeInBytes
                 // of silently falling back to the built-in Hall IR.
                 {
                     const juce::ScopedLock lock(irLock);
+                    irSourceBuffer = juce::AudioBuffer<float>();
                     missingIrPath = savedIrPath;
                     userIrMissingAtomic.store(true, std::memory_order_relaxed);
                     userIrPath.clear();
@@ -2585,7 +2593,8 @@ bool SDVerbAudioProcessor::loadUserIrFile(const juce::File& file, bool notifyHos
     juce::AudioFormatManager formatManager;
     formatManager.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
-    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+    if (reader == nullptr || reader->numChannels < 1
+        || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
         return false;
 
     const int maxSamples = static_cast<int>(std::llround(kMaxUserIrSeconds * reader->sampleRate));
