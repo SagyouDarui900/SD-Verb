@@ -7,7 +7,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **Format**: VST3 (64-bit)
 - **Supported OS**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.6.3
+- **Version**: 1.6.4
 - **License**: MIT License (plugin source code). The VST3 binary built with JUCE 8 is distributed under the AGPLv3 terms (see "License")
 
 ## Features

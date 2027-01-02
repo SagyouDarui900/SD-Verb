@@ -49,7 +49,7 @@ juce::String versionBadgeText()
 #ifdef JucePlugin_VersionString
     return "v" + juce::String(JucePlugin_VersionString);
 #else
-    return "v1.6.3";
+    return "v1.6.4";
 #endif
 }
 
