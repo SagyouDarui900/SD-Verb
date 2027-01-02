@@ -98,9 +98,69 @@ public:
                                        float duckReleaseMs = 80.0f,
                                        bool duckTwoStage = false) noexcept
     {
+        duckAmountPercent = finiteOr(duckAmountPercent, 0.0f);
+
+        // 1. Shared Peak Envelope Follower. The peak is sanitized
+        // so a NaN/Inf dry sample cannot poison envIn (and with
+        // it every later gate/duck decision), and clamped so an
+        // extreme finite peak cannot hold the envelope open for
+        // seconds while it decays back.
+        const float xPeak = sanitizeSample(std::max(std::abs(dryL), std::abs(dryR)));
+        if (xPeak > envIn)
+            envIn = envAttackAlpha * envIn + (1.0f - envAttackAlpha) * xPeak;
+        else
+            envIn = envReleaseAlpha * envIn + (1.0f - envReleaseAlpha) * xPeak;
+        if (!std::isfinite(envIn))
+            envIn = 0.0f;
+
+        // v1.3.1 fast path: with the gate off and no ducking, both gains
+        // are 1.0 (ramping back there with the same time constants if they
+        // were not). The envelope above is still tracked, so enabling the
+        // gate or the ducker later starts from a fresh envelope instead of
+        // a stale one. This skips the gate state machine and the log10
+        // below, which was computed on every sample even at Ducking 0%.
+        // v1.6.2 (F6): the second stage ramps back with its own (4x
+        // slower) release here too, so re-enabling 2-Stage never
+        // resumes from a stale low value. The fast path itself is
+        // unchanged: no second envelope follower is added, and the
+        // gate state machine and the log10 stay skipped.
+        const float duckAmountEarly = std::clamp(duckAmountPercent * 0.01f, 0.0f, 1.0f);
+        if (!gateEnabled && duckAmountEarly <= 0.0f)
+        {
+            if (gateGain < 1.0f || !std::isfinite(gateGain))
+                gateGain = std::isfinite(gateGain) ? (gateOpenAlpha * gateGain + (1.0f - gateOpenAlpha) * 1.0f) : 1.0f;
+            else
+                gateGain = 1.0f;
+
+            const bool duckNeedsRamp = (duckGain < 1.0f) || (duckGain2 < 1.0f)
+                                    || !std::isfinite(duckGain) || !std::isfinite(duckGain2);
+            if (duckNeedsRamp)
+            {
+                duckReleaseMs = finiteOr(duckReleaseMs, 80.0f);
+                if (std::abs(duckReleaseMs - lastDuckReleaseMs) > 1.0e-4f)
+                {
+                    lastDuckReleaseMs = duckReleaseMs;
+                    const float relSec = std::max(0.001f, duckReleaseMs * 0.001f);
+                    duckReleaseAlpha = std::exp(-1.0f / (relSec * static_cast<float>(sampleRate)));
+                    const float slowSec = std::max(0.001f, duckReleaseMs * 0.004f);
+                    duckReleaseSlowAlpha = std::exp(-1.0f / (slowSec * static_cast<float>(sampleRate)));
+                }
+                if (!std::isfinite(duckGain))
+                    duckGain = 1.0f;
+                else if (duckGain < 1.0f)
+                    duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * 1.0f;
+                if (!std::isfinite(duckGain2))
+                    duckGain2 = 1.0f;
+                else if (duckGain2 < 1.0f)
+                    duckGain2 = duckReleaseSlowAlpha * duckGain2 + (1.0f - duckReleaseSlowAlpha) * 1.0f;
+            }
+            currentGateState = GateState::Bypass;
+            holdCounter = 0;
+            return { envIn, gateGain, duckTwoStage ? duckGain2 : duckGain, currentGateState };
+        }
+
         gateThreshDb = finiteOr(gateThreshDb, -24.0f);
         gateReleaseMs = finiteOr(gateReleaseMs, 30.0f);
-        duckAmountPercent = finiteOr(duckAmountPercent, 0.0f);
         duckThreshDb = finiteOr(duckThreshDb, -36.0f);
         duckRatio = finiteOr(duckRatio, 1.0f);
         duckReleaseMs = finiteOr(duckReleaseMs, 80.0f);
@@ -119,55 +179,12 @@ public:
             const float slowSec = std::max(0.001f, duckReleaseMs * 0.004f);
             duckReleaseSlowAlpha = std::exp(-1.0f / (slowSec * static_cast<float>(sampleRate)));
         }
-        // 1. Shared Peak Envelope Follower. The peak is sanitized
-        // so a NaN/Inf dry sample cannot poison envIn (and with
-        // it every later gate/duck decision), and clamped so an
-        // extreme finite peak cannot hold the envelope open for
-        // seconds while it decays back.
-        const float xPeak = sanitizeSample(std::max(std::abs(dryL), std::abs(dryR)));
-        if (xPeak > envIn)
-            envIn = envAttackAlpha * envIn + (1.0f - envAttackAlpha) * xPeak;
-        else
-            envIn = envReleaseAlpha * envIn + (1.0f - envReleaseAlpha) * xPeak;
-        if (!std::isfinite(envIn))
-            envIn = 0.0f;
         if (!std::isfinite(gateGain))
             gateGain = 1.0f;
         if (!std::isfinite(duckGain))
             duckGain = 1.0f;
         if (!std::isfinite(duckGain2))
             duckGain2 = 1.0f;
-
-        // v1.3.1 fast path: with the gate off and no ducking, both gains
-        // are 1.0 (ramping back there with the same time constants if they
-        // were not). The envelope above is still tracked, so enabling the
-        // gate or the ducker later starts from a fresh envelope instead of
-        // a stale one. This skips the gate state machine and the log10
-        // below, which was computed on every sample even at Ducking 0%.
-        // v1.6.2 (F6): the second stage ramps back with its own (4x
-        // slower) release here too, so re-enabling 2-Stage never
-        // resumes from a stale low value. The fast path itself is
-        // unchanged: no second envelope follower is added, and the
-        // gate state machine and the log10 stay skipped.
-        const float duckAmountEarly = std::clamp(duckAmountPercent * 0.01f, 0.0f, 1.0f);
-        if (!gateEnabled && duckAmountEarly <= 0.0f)
-        {
-            if (gateGain < 1.0f)
-                gateGain = gateOpenAlpha * gateGain + (1.0f - gateOpenAlpha) * 1.0f;
-            else
-                gateGain = 1.0f;
-            if (duckGain < 1.0f)
-                duckGain = duckReleaseAlpha * duckGain + (1.0f - duckReleaseAlpha) * 1.0f;
-            else
-                duckGain = 1.0f;
-            if (duckGain2 < 1.0f)
-                duckGain2 = duckReleaseSlowAlpha * duckGain2 + (1.0f - duckReleaseSlowAlpha) * 1.0f;
-            else
-                duckGain2 = 1.0f;
-            currentGateState = GateState::Bypass;
-            holdCounter = 0;
-            return { envIn, gateGain, duckTwoStage ? duckGain2 : duckGain, currentGateState };
-        }
 
         // 2. 3-State Gate & Hold (with -3.0 dB hysteresis)
         if (!gateEnabled)
