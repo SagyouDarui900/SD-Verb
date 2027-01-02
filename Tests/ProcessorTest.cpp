@@ -67,15 +67,15 @@ void testPresets()
 {
     SDVerbAudioProcessor proc;
     CHECK(proc.getNumPrograms() == sdverb::kNumFactoryPresets);
-    CHECK(sdverb::kNumFactoryPresets == 17);
+    CHECK(sdverb::kNumFactoryPresets == 48);
 
     // Each preset value must lie inside its parameter range
     for (int i = 0; i < sdverb::kNumFactoryPresets; ++i)
     {
         const auto& p = sdverb::kFactoryPresets[i];
-        CHECK(p.algo >= 0 && p.algo <= 6);
+        CHECK(p.algo >= 0 && p.algo <= 8);
         CHECK(p.size >= 10.0f && p.size <= 100.0f);
-        CHECK(p.decay >= 0.05f && p.decay <= 5.0f);
+        CHECK(p.decay >= 0.05f && p.decay <= 10.0f);
         CHECK(p.predelay >= 0.0f && p.predelay <= 100.0f);
         CHECK(p.pdlyRate >= 0 && p.pdlyRate <= 9);
         CHECK(p.damping >= 0.0f && p.damping <= 100.0f);
@@ -106,14 +106,29 @@ void testPresets()
         CHECK(p.outGain >= -24.0f && p.outGain <= 12.0f);
         CHECK(p.erBalance >= 0.0f && p.erBalance <= 100.0f);
         CHECK(p.erSize >= 0.5f && p.erSize <= 2.0f);
+        // v1.5.0 / P1 / v1.6.2 preset fields
+        CHECK(p.decayLow >= 0.25f && p.decayLow <= 4.0f);
+        CHECK(p.decayMid >= 0.25f && p.decayMid <= 4.0f);
+        CHECK(p.decayHigh >= 0.25f && p.decayHigh <= 4.0f);
+        CHECK(p.modRate >= 0.05f && p.modRate <= 10.0f);
+        CHECK(p.diffusion >= 0.0f && p.diffusion <= 100.0f);
+        CHECK(p.tailMode >= 0 && p.tailMode <= 2);
+        CHECK(p.wetMidFreq >= 100.0f && p.wetMidFreq <= 5000.0f);
+        CHECK(p.trigSource >= 0 && p.trigSource <= 1);
+        CHECK(p.nonlinHoldMs >= 50.0f && p.nonlinHoldMs <= 2000.0f);
+        CHECK(p.erSource >= 0 && p.erSource <= 1);
+        CHECK(p.lofiSteps >= 256.0f && p.lofiSteps <= 1024.0f);
+        CHECK(p.decayRate >= 0 && p.decayRate <= 5);
+        CHECK(p.mixLaw >= 0 && p.mixLaw <= 1);
+        CHECK(!p.freeze);
     }
 
-    // One factory preset per mode (DENSE 0, METAL 1, PLATE 2, MOD 3, SHIMMER 4, SPRING 5, CONV 6)
+    // At least one factory preset per mode (0..8: DENSE, METAL, PLATE, MOD, SHIMMER, SPRING, CONV, CHAMBER, ROOM)
     {
-        bool seen[7] = {};
+        bool seen[9] = {};
         for (int i = 0; i < sdverb::kNumFactoryPresets; ++i)
             seen[sdverb::kFactoryPresets[i].algo] = true;
-        for (int a = 0; a < 7; ++a)
+        for (int a = 0; a < 9; ++a)
             CHECK(seen[a]);
     }
 
@@ -166,9 +181,22 @@ void testPresets()
         checkNear(getPlain(proc, "out_limit"), p.outLimit ? 1.0f : 0.0f, 0.5f, "out_limit");
         checkNear(getPlain(proc, "er_balance"), p.erBalance, 0.02f, "er_balance");
         checkNear(getPlain(proc, "er_size"), p.erSize, 0.02f, "er_size");
+        checkNear(getPlain(proc, "decay_low"), p.decayLow, 0.02f, "decay_low");
+        checkNear(getPlain(proc, "decay_mid"), p.decayMid, 0.02f, "decay_mid");
+        checkNear(getPlain(proc, "decay_high"), p.decayHigh, 0.02f, "decay_high");
+        checkNear(getPlain(proc, "mod_rate"), p.modRate, 0.02f, "mod_rate");
+        checkNear(getPlain(proc, "diffusion"), p.diffusion, 0.02f, "diffusion");
+        checkNear(getPlain(proc, "tail_mode"), static_cast<float>(p.tailMode), 0.5f, "tail_mode");
+        checkNear(getPlain(proc, "wet_mid_freq"), p.wetMidFreq, 1.0f, "wet_mid_freq");
+        checkNear(getPlain(proc, "trig_source"), static_cast<float>(p.trigSource), 0.5f, "trig_source");
+        checkNear(getPlain(proc, "nonlin_hold_ms"), p.nonlinHoldMs, 1.0f, "nonlin_hold_ms");
+        checkNear(getPlain(proc, "er_source"), static_cast<float>(p.erSource), 0.5f, "er_source");
+        checkNear(getPlain(proc, "lofi_steps"), p.lofiSteps, 1.0f, "lofi_steps");
+        checkNear(getPlain(proc, "decay_rate"), static_cast<float>(p.decayRate), 0.5f, "decay_rate");
+        checkNear(getPlain(proc, "mix_law"), static_cast<float>(p.mixLaw), 0.5f, "mix_law");
     }
 
-    std::cout << "  [OK] 17 factory presets: values in range and applied correctly\n";
+    std::cout << "  [OK] 48 factory presets: values in range and applied correctly\n";
 }
 
 // Sum of |L - R| over a 2 s L-only impulse response at the given Width.

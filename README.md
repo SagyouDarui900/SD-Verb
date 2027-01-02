@@ -7,7 +7,7 @@
 - **フォーマット**: VST3 (64-bit)
 - **対応 OS**: Windows 10 / Windows 11 (x64)
 - **フレームワーク**: JUCE 8 (C++20)
-- **バージョン**: 1.6.4
+- **バージョン**: 1.6.5
 - **ライセンス**: MIT License（本体ソースコード）。JUCE 8 でビルドした VST3 バイナリには AGPLv3 の条件が適用されます（「ライセンス」を参照）
 
 ## 主な機能
@@ -163,6 +163,37 @@
 | 14 | `Hall - Convolution` | `CONV` | 内蔵 Hall IR（`2.0 s`）と `Pre-Delay 15 ms` の設定 |
 | 15 | `Vocal - BPM Sync + Wet EQ` | `DENSE` | 140 BPM 同期 Decay、Wet 500 Hz `-6 dB`、初期反射 `25%`、2 段階ダッキング |
 | 16 | `Pad - Wide Early Tail` | `DENSE` | 初期反射 `40%` と `L/R Delay 20 ms` の設定 |
+| 17 | `Room - Vocal Booth` | `ROOM` | 小空間ブース（`Size 18%`, `Decay 0.28 s`）、`ER Source: Filtered`、帯域別 Decay 設定 |
+| 18 | `Room - Wood Studio` | `ROOM` | 中規模スタジオ（`Size 32%`, `Decay 0.55 s`）、低域寄り Decay、`Diffusion 85%`、`Equal Power` |
+| 19 | `Room - Dialogue Tight` | `ROOM` | セリフ向け短残響（`Decay 0.22 s`, `Mix 16%`）、ダッキング `Ratio 2.5`、`ER Source: Filtered` |
+| 20 | `Room - Drum Overhead Air` | `ROOM` | ドラムオーバーヘッド向けステレオ空間（`Width 135%`, 高域 Decay `1.1x`） |
+| 21 | `Chamber - Classic Vocal` | `CHAMBER` | ボーカル向けチェンバー（`Decay 1.35 s`）、2 段階ダッキング（`Ratio 3.5`）、`Equal Power` |
+| 22 | `Chamber - Dark Vintage` | `CHAMBER` | 高域を抑えた暗めのチェンバー（`Wet High Cut 6.5 kHz`, 低域 Decay `1.35x`） |
+| 23 | `Chamber - Strings Lush` | `CHAMBER` | ストリングス向けの広いチェンバー（`Size 66%`, `Width 145%`, `L/R Delay 6 ms`） |
+| 24 | `Chamber - Snare Depth` | `CHAMBER` | スネアに奥行きを足す設定（`Decay 0.95 s`, 低域 `0.55x`, 高域 `1.2x`, `ER 40%`） |
+| 25 | `Plate - Warm Vocal` | `PLATE` | ボーカル向けプレート（`Pre-Delay 28 ms`, ダッキング `Ratio 3.0`, Wet Mid `420 Hz -4 dB`） |
+| 26 | `Plate - Gold Drum` | `PLATE` | スネア・タム向けの明るいプレート（`Decay 0.85 s`, 高域 Decay `1.35x`, `Diffusion 95%`） |
+| 27 | `Plate - Dark 140` | `PLATE` | 高域を抑えたクラシックプレート（`Damping 70%`, `Wet High Cut 7 kHz`） |
+| 28 | `Plate - Slap Echo Sparse` | `PLATE` | 低拡散度（`Diffusion 22%`）と `Pre-Delay 45 ms` による疎なプレートエコー |
+| 29 | `Hall - Concert Balanced` | `DENSE` | ホール残響（`Size 82%`, `Decay 2.80 s`）、低域 `1.3x` / 高域 `0.6x`、`ER Size 1.4x` |
+| 30 | `Hall - Cathedral Huge` | `DENSE` | 大空間ロングホール（`Size 98%`, `Decay 6.80 s`, `ER Size 1.8x`, `Mix 45%`） |
+| 31 | `Lead - 1 Bar Sync Duck` | `DENSE` | `1/16` Pre-Delay と `1 Bar` Decay 同期、2 段階ダッキング（`Ratio 4.5`） |
+| 32 | `Lead - Ext SC Ducker` | `DENSE` | 外部サイドチェイン（`Trigger Source: External`）駆動の 2 段階ダッキング（`Ratio 6.0`） |
+| 33 | `Pad - Sparse Grainy Tail` | `DENSE` | 低拡散度（`Diffusion 15%`）と `L/R Delay 18 ms` の粒立ちがあるパッド残響 |
+| 34 | `Pad - Swell Bloom` | `DENSE` | `Tail Mode: SWELL` により原音後に持ち上がるパッド残響（`Decay 3.80 s`） |
+| 35 | `Guitar - Swell Ambient` | `MOD` | `Tail Mode: SWELL` と緩やかな変調（`Mod Rate 0.65 Hz`）のアンビエントギター設定 |
+| 36 | `Snare - 80s Nonlin Gated` | `PLATE` | `Tail Mode: NONLIN`（`Nonlin Hold 280 ms`）による 80 年代風ゲートスネア |
+| 37 | `Drum - Nonlin Short Slam` | `ROOM` | `Tail Mode: NONLIN`（`Nonlin Hold 140 ms`）と初期反射 `55%` の短いゲートドラム |
+| 38 | `Mod - Chorus Lush` | `MOD` | `Mod Rate 2.2 Hz`, `Mod Depth 65%` によるコーラス感のある短残響 |
+| 39 | `Mod - Tape Warble` | `MOD` | 遅い変調（`0.45 Hz`, `85%`）と `Lo-Fi`（`512 steps`）を組み合わせたテープ風設定 |
+| 40 | `Mod - Vibrato Dream` | `MOD` | 速い変調（`5.2 Hz`, `75%`）と `Width 170%` の浮遊感ある空間設定 |
+| 41 | `Shimmer - Fifth +7 Warm` | `SHIMMER` | `+7 st`（5 度）シマー（`62%`）と `Wet High Cut 9 kHz` の丸い響き |
+| 42 | `Shimmer - Airy +19` | `SHIMMER` | `+19 st`（1 オクターブ+5 度）シマー（`50%`）の高域向け残響 |
+| 43 | `Shimmer - Swell Pad` | `SHIMMER` | `+12 st` シマー（`78%`）と `Tail Mode: SWELL` のパッド設定（`Decay 5.50 s`） |
+| 44 | `Spring - Surf Clean` | `SPRING` | `Lo-Fi` オフ、Wet Mid `1.6 kHz +3 dB` のクリーンなスプリング残響 |
+| 45 | `Metal - Crushed Bit Gate` | `METAL` | `Lo-Fi`（`256 steps`）と `1/16` 同期ゲートを組み合わせた粗い金属残響 |
+| 46 | `Conv - Plate Crisp` | `CONV` | 内蔵 Plate IR（`Size 85%`, `Decay 1.60 s`）と `Pre-Delay 14 ms` |
+| 47 | `Conv - Reverse Hall FX` | `CONV` | 内蔵 Hall IR の反転再生（`IR Reverse: On`, `Mix 50%`） |
 
 ## インストールとビルド
 

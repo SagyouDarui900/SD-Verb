@@ -7,7 +7,7 @@ SD-Verb is a 64-bit VST3 reverb plugin with 9 reverb algorithms, a tempo-synced 
 - **Format**: VST3 (64-bit)
 - **Supported OS**: Windows 10 / Windows 11 (x64)
 - **Framework**: JUCE 8 (C++20)
-- **Version**: 1.6.4
+- **Version**: 1.6.5
 - **License**: MIT License (plugin source code). The VST3 binary built with JUCE 8 is distributed under the AGPLv3 terms (see "License")
 
 ## Features
@@ -163,6 +163,37 @@ All 54 parameters support DAW automation and project save.
 | 14 | `Hall - Convolution` | `CONV` | Built-in Hall IR (`2.0 s`) with `Pre-Delay 15 ms` |
 | 15 | `Vocal - BPM Sync + Wet EQ` | `DENSE` | 140 BPM synced Decay, Wet 500 Hz `-6 dB`, early reflections `25%`, 2-stage ducking |
 | 16 | `Pad - Wide Early Tail` | `DENSE` | Early reflections `40%` with `L/R Delay 20 ms` |
+| 17 | `Room - Vocal Booth` | `ROOM` | Small vocal booth (`Size 18%`, `Decay 0.28 s`), `ER Source: Filtered`, band decay |
+| 18 | `Room - Wood Studio` | `ROOM` | Medium studio room (`Size 32%`, `Decay 0.55 s`), warm low decay, `Diffusion 85%`, `Equal Power` |
+| 19 | `Room - Dialogue Tight` | `ROOM` | Tight speech space (`Decay 0.22 s`, `Mix 16%`), ducking `Ratio 2.5`, `ER Source: Filtered` |
+| 20 | `Room - Drum Overhead Air` | `ROOM` | Stereo drum overhead room (`Width 135%`, high decay `1.1x`) |
+| 21 | `Chamber - Classic Vocal` | `CHAMBER` | Vocal chamber (`Decay 1.35 s`), 2-stage ducking (`Ratio 3.5`), `Equal Power` |
+| 22 | `Chamber - Dark Vintage` | `CHAMBER` | Dark chamber (`Wet High Cut 6.5 kHz`, low decay `1.35x`) |
+| 23 | `Chamber - Strings Lush` | `CHAMBER` | Wide strings chamber (`Size 66%`, `Width 145%`, `L/R Delay 6 ms`) |
+| 24 | `Chamber - Snare Depth` | `CHAMBER` | Snare depth (`Decay 0.95 s`, low `0.55x`, high `1.2x`, `ER 40%`) |
+| 25 | `Plate - Warm Vocal` | `PLATE` | Vocal plate (`Pre-Delay 28 ms`, ducking `Ratio 3.0`, Wet Mid `420 Hz -4 dB`) |
+| 26 | `Plate - Gold Drum` | `PLATE` | Bright drum plate (`Decay 0.85 s`, high decay `1.35x`, `Diffusion 95%`) |
+| 27 | `Plate - Dark 140` | `PLATE` | Rolled-off classic plate (`Damping 70%`, `Wet High Cut 7 kHz`) |
+| 28 | `Plate - Slap Echo Sparse` | `PLATE` | Low diffusion (`22%`) with `Pre-Delay 45 ms` for a sparse plate echo |
+| 29 | `Hall - Concert Balanced` | `DENSE` | Concert hall (`Size 82%`, `Decay 2.80 s`), low `1.3x` / high `0.6x`, `ER Size 1.4x` |
+| 30 | `Hall - Cathedral Huge` | `DENSE` | Large long hall (`Size 98%`, `Decay 6.80 s`, `ER Size 1.8x`, `Mix 45%`) |
+| 31 | `Lead - 1 Bar Sync Duck` | `DENSE` | `1/16` pre-delay, `1 Bar` decay sync, and 2-stage ducking (`Ratio 4.5`) |
+| 32 | `Lead - Ext SC Ducker` | `DENSE` | External sidechain (`Trigger Source: External`) 2-stage ducking (`Ratio 6.0`) |
+| 33 | `Pad - Sparse Grainy Tail` | `DENSE` | Low diffusion (`15%`) and `L/R Delay 18 ms` grainy pad tail |
+| 34 | `Pad - Swell Bloom` | `DENSE` | `Tail Mode: SWELL` blooming behind dry input (`Decay 3.80 s`) |
+| 35 | `Guitar - Swell Ambient` | `MOD` | `Tail Mode: SWELL` with slow modulation (`Mod Rate 0.65 Hz`) |
+| 36 | `Snare - 80s Nonlin Gated` | `PLATE` | `Tail Mode: NONLIN` (`Nonlin Hold 280 ms`) 80s-style gated snare |
+| 37 | `Drum - Nonlin Short Slam` | `ROOM` | `Tail Mode: NONLIN` (`Nonlin Hold 140 ms`) with `ER 55%` |
+| 38 | `Mod - Chorus Lush` | `MOD` | `Mod Rate 2.2 Hz`, `Mod Depth 65%` chorus-like short reverb |
+| 39 | `Mod - Tape Warble` | `MOD` | Slow pitch drift (`0.45 Hz`, `85%`) with `Lo-Fi` (`512 steps`) |
+| 40 | `Mod - Vibrato Dream` | `MOD` | Fast modulation (`5.2 Hz`, `75%`) with `Width 170%` |
+| 41 | `Shimmer - Fifth +7 Warm` | `SHIMMER` | `+7 st` fifth shimmer (`62%`) with `Wet High Cut 9 kHz` |
+| 42 | `Shimmer - Airy +19` | `SHIMMER` | `+19 st` shimmer (`50%`) for high-end sparkle |
+| 43 | `Shimmer - Swell Pad` | `SHIMMER` | `+12 st` shimmer (`78%`) with `Tail Mode: SWELL` (`Decay 5.50 s`) |
+| 44 | `Spring - Surf Clean` | `SPRING` | Clean spring reverb with `Lo-Fi` off and Wet Mid `1.6 kHz +3 dB` |
+| 45 | `Metal - Crushed Bit Gate` | `METAL` | Gritty `Lo-Fi` (`256 steps`) with `1/16` synced gate |
+| 46 | `Conv - Plate Crisp` | `CONV` | Built-in Plate IR (`Size 85%`, `Decay 1.60 s`) with `Pre-Delay 14 ms` |
+| 47 | `Conv - Reverse Hall FX` | `CONV` | Reversed built-in Hall IR (`IR Reverse: On`, `Mix 50%`) |
 
 ## Installation and Build
 
