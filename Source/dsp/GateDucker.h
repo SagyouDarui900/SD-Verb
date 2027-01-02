@@ -229,14 +229,25 @@ public:
         const float duckAmount = duckAmountEarly;
         if (duckAmount > 0.0f)
         {
-            const float envDb = 20.0f * std::log10(std::max(envIn, 1.0e-5f));
             const float thresh = std::clamp(duckThreshDb, -60.0f, -0.1f);
-            const float excessDb = std::max(0.0f, envDb - thresh);
+            if (std::abs(thresh - lastDuckThreshDb) > 1.0e-4f)
+            {
+                lastDuckThreshDb = thresh;
+                cachedDuckThreshLin = std::exp(thresh * 0.11512925464970229f); // ln(10)/20
+            }
             const float ratio = std::clamp(duckRatio, 1.0f, 10.0f);
-            // Ratio 1.0 is the default (and the no-reduction point):
-            // skip the std::pow call, the target is 1.0.
-            const float reductionDb = excessDb * (1.0f - 1.0f / ratio);
-            const float compGain = (reductionDb <= 0.0f) ? 1.0f : std::pow(10.0f, -reductionDb / 20.0f);
+            if (std::abs(ratio - lastDuckRatio) > 1.0e-5f)
+            {
+                lastDuckRatio = ratio;
+                cachedDuckSlope = 1.0f - 1.0f / ratio;
+            }
+
+            float compGain = 1.0f;
+            if (cachedDuckSlope > 0.0f && envIn > cachedDuckThreshLin)
+            {
+                // (threshLin / envIn)^(1 - 1/ratio) == 10^(-(envDb - thresh)*(1 - 1/ratio)/20)
+                compGain = std::exp(cachedDuckSlope * std::log(cachedDuckThreshLin / envIn));
+            }
             const float gTarget = 1.0f - duckAmount * (1.0f - compGain);
 
             if (gTarget < duckGain)
@@ -304,6 +315,10 @@ private:
     float lastGateReleaseMs = -1.0f;
     float cachedRelAlpha = 0.999f;
     float lastDuckReleaseMs = 80.0f;
+    float lastDuckThreshDb = -999.0f;
+    float cachedDuckThreshLin = 0.015848932f; // -36 dB
+    float lastDuckRatio = -1.0f;
+    float cachedDuckSlope = 0.0f;
 };
 
 } // namespace sdverb

@@ -700,11 +700,15 @@ sdverb::GateDucker::ProcessResult SDVerbAudioProcessor::processPostCore(
     const float m = mix * 0.01f;
     if (mixLaw == 1)
     {
-        const float angle = m * (juce::MathConstants<float>::pi * 0.5f);
-        const float dryGain = std::cos(angle);
-        const float wetGain = std::sin(angle);
-        outL = dryGain * dryL + wetGain * widL;
-        outR = dryGain * dryR + wetGain * widR;
+        if (m != lastMixEqPowM)
+        {
+            lastMixEqPowM = m;
+            const float angle = m * (juce::MathConstants<float>::pi * 0.5f);
+            cachedEqPowDry = std::cos(angle);
+            cachedEqPowWet = std::sin(angle);
+        }
+        outL = cachedEqPowDry * dryL + cachedEqPowWet * widL;
+        outR = cachedEqPowDry * dryR + cachedEqPowWet * widR;
     }
     else
     {
@@ -1014,7 +1018,15 @@ void SDVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     wetMidFreqSmooth.setTargetValue(wetMidFreqParam->load());
     erAmountSmooth.setTargetValue(erAmountParam->load());
     lrDelaySmooth.setTargetValue(lrDelayParam->load());
-    outGainSmooth.setTargetValue(std::pow(10.0f, outGainParam->load() / 20.0f));
+    {
+        const float ogDb = outGainParam->load();
+        if (std::abs(ogDb - lastOutGainDb) > 1.0e-5f)
+        {
+            lastOutGainDb = ogDb;
+            cachedOutGainLin = std::exp(ogDb * 0.11512925464970229f); // ln(10)/20
+        }
+        outGainSmooth.setTargetValue(cachedOutGainLin);
+    }
 
     // v1.4.0 block-constant duck / ER parameters (no per-sample
     // smoothing needed: duck gains are smoothed by their own attack /

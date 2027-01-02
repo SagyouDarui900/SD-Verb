@@ -1282,8 +1282,9 @@ private:
     SDVERB_FORCE_INLINE float computeFeedbackGain(float delaySamples, float decaySec) const noexcept
     {
         ++feedbackGainPowCount;
+        constexpr float kNeg3Ln10 = -6.907755278982137f; // -3 * ln(10)
         const float tau = delaySamples / static_cast<float>(sampleRate);
-        return std::pow(10.0f, -3.0f * tau / decaySec);
+        return std::exp(kNeg3Ln10 * tau / decaySec);
     }
 
     // Per-band feedback-gain ratio to the nominal gain. At a

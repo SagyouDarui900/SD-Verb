@@ -526,6 +526,11 @@ private:
     // path must not call std::pow: two powf calls per sample cost
     // ~28 ms per 10 s of audio, measured 2026-12-08).
     float outLimCeilingLin = 1.0f;
+    float lastOutGainDb = -999.0f;
+    float cachedOutGainLin = 1.0f;
+    float lastMixEqPowM = -1.0f;
+    float cachedEqPowDry = 1.0f;
+    float cachedEqPowWet = 0.0f;
 
     // A/B slots (persisted since schemaVersion 2) and Mix lock.
     // abLock guards abSlotA/abSlotB snapshots across message/state
